@@ -113,6 +113,41 @@ static int find_ap(wlan_link *l) {
     return -1;
 }
 
+int wlan_scan(rt2570 *d, wlan_bss *out, int max, unsigned dwell_ms) {
+    static uint8_t buf[RX_BUF]; int n = 0;
+    rt_rx_enable(d, 0);
+    for (int ch = 1; ch <= 13; ch++) {
+        rt_set_channel(d, ch);
+        long until = wlan_now_ms() + dwell_ms;
+        while (wlan_now_ms() < until) {
+            rt_rx rx; int r = rt_recv(d, buf, &rx, 50);
+            if (r < 0) return -1;
+            if (r == 0 || rx.crc_err || rx.len < 40) continue;
+            const uint8_t *f = rx.data;
+            if (f[0] != 0x80 && f[0] != 0x50) continue;
+            const uint8_t *ie = f + 36, *end = f + rx.len - 4;
+            wlan_bss b; memset(&b, 0, sizeof b); b.ch = ch; b.rssi = rx.rssi_dbm;
+            int have_ssid = 0;
+            while (ie + 2 <= end && ie + 2 + ie[1] <= end) {
+                if (ie[0] == 0 && ie[1] <= 32) { memcpy(b.ssid, ie + 2, ie[1]); have_ssid = ie[1] && ie[2]; }
+                if (ie[0] == 3 && ie[1] == 1) b.ch = ie[2];
+                if (ie[0] == 48) b.rsn = 1;
+                ie += 2 + ie[1];
+            }
+            if (!have_ssid || b.ch != ch) continue;
+            for (const char *c = b.ssid; *c; c++) if ((unsigned char)*c < 32) { have_ssid = 0; break; }
+            if (!have_ssid) continue;
+            memcpy(b.bssid, f + 16, 6);
+            int i; for (i = 0; i < n; i++) if (!strcmp(out[i].ssid, b.ssid)) break;
+            if (i < n) { if (b.rssi > out[i].rssi) out[i] = b; }
+            else if (n < max) out[n++] = b;
+        }
+    }
+    for (int i = 1; i < n; i++)
+        for (int j = i; j > 0 && out[j].rssi > out[j-1].rssi; j--) { wlan_bss t = out[j]; out[j] = out[j-1]; out[j-1] = t; }
+    return n;
+}
+
 static int wait_mgmt(wlan_link *l, uint8_t fc0, uint8_t *out, int *olen, unsigned ms) {
     static uint8_t buf[RX_BUF]; long until = wlan_now_ms() + ms;
     while (wlan_now_ms() < until) {

@@ -25,7 +25,11 @@ typedef struct {
     uint16_t last_rx_seq;
 } wlan_link;
 
+typedef struct { char ssid[33]; uint8_t bssid[6]; int ch, rssi, rsn; } wlan_bss;
+
 long wlan_now_ms(void);
+/* Passive scan of channels 1-13 (dwell_ms each). Strongest BSS per SSID, sorted by signal. */
+int  wlan_scan(rt2570 *d, wlan_bss *out, int max, unsigned dwell_ms);
 void wlan_rand(uint8_t *b, unsigned n);
 
 /* Scan, authenticate, associate and (if RSN) run the 4-way handshake. 0 = connected. */

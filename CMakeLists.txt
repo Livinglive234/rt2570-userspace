@@ -19,3 +19,18 @@ target_include_directories(rt2570d PRIVATE ${LIBUSB_INC})
 target_link_libraries(rt2570d ${LIBUSB_LIB} Threads::Threads)
 target_link_libraries(rt2570-probe Threads::Threads)
 target_link_libraries(rt2570-join Threads::Threads)
+
+# GUI: macOS menu bar app (bundles rt2570d), Windows tray app.
+if(APPLE)
+  add_custom_target(menubar-app ALL
+    COMMAND ${CMAKE_SOURCE_DIR}/macos/build.sh
+    DEPENDS rt2570d ${CMAKE_SOURCE_DIR}/macos/RT2570WiFi.swift
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} COMMENT "Building RT2570 Wi-Fi.app")
+endif()
+if(WIN32)
+  add_executable(rt2570tray WIN32 windows/tray.c)
+  target_link_libraries(rt2570tray ws2_32)
+  if(MINGW)
+    target_link_options(rt2570tray PRIVATE -municode)
+  endif()
+endif()

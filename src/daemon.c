@@ -1,5 +1,21 @@
-/* rt2570d SSID — keep the WUSB54G connected to SSID and expose it to the OS as an
- * Ethernet interface (macOS feth100, Linux rt2570wlan0). Needs root. Ctrl-C to stop. */
+/* rt2570d [SSID] — run the WUSB54G and expose it to the OS as an Ethernet interface
+ * (macOS feth100, Linux rt2570wlan0). Needs root.
+ *
+ * With an SSID it asks for the passphrase and connects, as before. Without one it
+ * reconnects to the last network it joined (if any) and otherwise waits for a client
+ * (the menu bar / tray app, or nc) on the control port, 127.0.0.1:47570.
+ *
+ * Control protocol: one request per connection, a line of tab-separated fields;
+ * the reply is lines of tab-separated fields ending with "END".
+ *   STATUS                     -> key<TAB>value lines
+ *   SCAN                       -> net<TAB>signal<TAB>channel<TAB>secure(0/1)<TAB>ssid lines
+ *                                 (a fresh scan when not connected, else the last results)
+ *   CONNECT<TAB>ssid<TAB>pass  -> OK (empty pass for an open network)
+ *   DISCONNECT                 -> OK (also forgets the saved network)
+ *   RATE<TAB>n                 -> OK  (TX rate in 500 kb/s units, 0 = automatic)
+ *   TXPOWER<TAB>n              -> OK  (0..31, -1 = EEPROM value)
+ *   QUIT                       -> OK, then the daemon disconnects and exits
+ * The port only listens on loopback, so any local user can control the adapter. */
 #include "rt2570.h"
 #include "wlan.h"
 #include "netif.h"
@@ -11,10 +27,37 @@
 #include <signal.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <errno.h>
+#include <stdarg.h>
+#include <sys/stat.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+
+#define CTL_PORT 47570
+#ifdef __APPLE__
+#define STATE_DIR "/Library/Application Support/rt2570d"
+#else
+#define STATE_DIR "/var/lib/rt2570d"
+#endif
+#define SAVED_NET STATE_DIR "/network"
 
 static volatile int running = 1, link_up = 0;
-static wlan_link L; static netif N;
+static wlan_link L; static netif N; static rt2570 D;
 static unsigned long tx_frames, rx_frames;
+
+/* Requests from the control thread, carried out by the main loop (it owns the radio). */
+static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+static int want_up;                         /* user wants a connection */
+static int req_connect, req_disconnect, req_scan, scan_gen;
+static char new_ssid[33]; static uint8_t new_pmk[32]; static int new_have_pmk;
+static int rate_override, txpower_req = -1, fixed_rate;
+static wlan_bss nets[64]; static int nnets;
+static char state[16] = "idle", last_error[128];
+
+static void set_state(const char *s) { pthread_mutex_lock(&mu); snprintf(state, sizeof state, "%s", s); pthread_mutex_unlock(&mu); }
+static void set_error(const char *s) { pthread_mutex_lock(&mu); snprintf(last_error, sizeof last_error, "%s", s); pthread_mutex_unlock(&mu); }
 
 static void on_signal(int s) {
     (void)s;
@@ -33,94 +76,286 @@ static void *host_to_air(void *arg) {
     return NULL;
 }
 
+/* ---------- saved network (SSID + PMK, root-only file) ---------- */
+static void save_network(void) {
+    mkdir(STATE_DIR, 0700);
+    FILE *f = fopen(SAVED_NET ".tmp", "wb");
+    if (!f) return;
+    chmod(SAVED_NET ".tmp", 0600);
+    fprintf(f, "%s\n", L.ssid);
+    if (L.have_pmk) for (int i = 0; i < 32; i++) fprintf(f, "%02x", L.pmk[i]);
+    fprintf(f, "\n"); fclose(f);
+    rename(SAVED_NET ".tmp", SAVED_NET);
+}
+static int load_network(void) {
+    FILE *f = fopen(SAVED_NET, "rb"); char line[128];
+    if (!f) return -1;
+    int ok = fgets(line, sizeof line, f) != NULL;
+    if (ok) {
+        line[strcspn(line, "\n")] = 0; snprintf(L.ssid, sizeof L.ssid, "%s", line);
+        L.have_pmk = 0;
+        if (fgets(line, sizeof line, f) && strlen(line) >= 64) {
+            for (int i = 0; i < 32; i++) { unsigned v; sscanf(line + 2 * i, "%2x", &v); L.pmk[i] = (uint8_t)v; }
+            L.have_pmk = 1;
+        }
+    }
+    fclose(f);
+    return ok && L.ssid[0] ? 0 : -1;
+}
+
+/* ---------- control server ---------- */
+static void sendf(int fd, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void sendf(int fd, const char *fmt, ...) {
+    char b[512]; va_list ap; va_start(ap, fmt); int n = vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
+    if (n > 0) (void)!write(fd, b, n < (int)sizeof b ? (size_t)n : sizeof b - 1);
+}
+
+static void if_ip(char *out, size_t n) {
+    struct ifaddrs *ia, *p; out[0] = 0;
+    if (getifaddrs(&ia)) return;
+    for (p = ia; p; p = p->ifa_next)
+        if (p->ifa_addr && p->ifa_addr->sa_family == AF_INET && !strcmp(p->ifa_name, N.name)) {
+            inet_ntop(AF_INET, &((struct sockaddr_in *)p->ifa_addr)->sin_addr, out, (socklen_t)n); break;
+        }
+    freeifaddrs(ia);
+}
+
+static void handle_client(int fd) {
+    char req[256]; int n = 0;
+    while (n < (int)sizeof req - 1) {
+        ssize_t r = read(fd, req + n, 1);
+        if (r <= 0 || req[n] == '\n') break;
+        n++;
+    }
+    req[n] = 0;
+    if (n && req[n-1] == '\r') req[--n] = 0;
+    char *arg1 = strchr(req, '\t'), *arg2 = NULL;
+    if (arg1) { *arg1++ = 0; arg2 = strchr(arg1, '\t'); if (arg2) *arg2++ = 0; }
+
+    if (!strcmp(req, "STATUS")) {
+        char ip[64]; if_ip(ip, sizeof ip);
+        pthread_mutex_lock(&mu);
+        sendf(fd, "state\t%s\nssid\t%s\n", state, want_up ? L.ssid : "");
+        if (link_up)
+            sendf(fd, "signal\t%d\nchannel\t%d\nrate\t%d\nrate_mode\t%s\nbssid\t%02x:%02x:%02x:%02x:%02x:%02x\nsecure\t%d\n",
+                  L.rssi, L.ch, L.data_rate, rate_override ? "manual" : "auto",
+                  L.bssid[0], L.bssid[1], L.bssid[2], L.bssid[3], L.bssid[4], L.bssid[5], L.rsn);
+        sendf(fd, "iface\t%s\nip\t%s\nmac\t%02x:%02x:%02x:%02x:%02x:%02x\nrx_frames\t%lu\ntx_frames\t%lu\nr17\t0x%02x\ntxpower\t%d\nerror\t%s\nEND\n",
+              N.name, ip, D.mac[0], D.mac[1], D.mac[2], D.mac[3], D.mac[4], D.mac[5],
+              rx_frames, tx_frames, D.r17, D.txpower, last_error);
+        pthread_mutex_unlock(&mu);
+    } else if (!strcmp(req, "SCAN")) {
+        pthread_mutex_lock(&mu);
+        int g = scan_gen;
+        if (!want_up) req_scan = 1;
+        pthread_mutex_unlock(&mu);
+        for (int i = 0; i < 100 && !want_up; i++) {             /* scan takes ~1.5 s */
+            pthread_mutex_lock(&mu); int done = scan_gen != g; pthread_mutex_unlock(&mu);
+            if (done) break;
+            usleep(50000);
+        }
+        pthread_mutex_lock(&mu);
+        for (int i = 0; i < nnets; i++)
+            sendf(fd, "net\t%d\t%d\t%d\t%s\n", nets[i].rssi, nets[i].ch, nets[i].rsn, nets[i].ssid);
+        pthread_mutex_unlock(&mu);
+        sendf(fd, "END\n");
+    } else if (!strcmp(req, "CONNECT") && arg1 && *arg1 && strlen(arg1) <= 32) {
+        const char *pass = arg2 ? arg2 : "";
+        size_t pl = strlen(pass);
+        if (pl && (pl < 8 || pl > 63)) { sendf(fd, "ERR\tpassphrase must be 8-63 characters\nEND\n"); goto out; }
+        uint8_t pmk[32];
+        if (pl) pbkdf2_sha1(pass, (const uint8_t *)arg1, strlen(arg1), 4096, pmk, 32);
+        pthread_mutex_lock(&mu);
+        snprintf(new_ssid, sizeof new_ssid, "%s", arg1);
+        memcpy(new_pmk, pmk, 32); new_have_pmk = pl > 0; req_connect = 1;
+        pthread_mutex_unlock(&mu);
+        memset(pmk, 0, sizeof pmk);
+        sendf(fd, "OK\nEND\n");
+    } else if (!strcmp(req, "DISCONNECT")) {
+        pthread_mutex_lock(&mu); req_disconnect = 1; pthread_mutex_unlock(&mu);
+        sendf(fd, "OK\nEND\n");
+    } else if (!strcmp(req, "RATE") && arg1) {
+        int r = atoi(arg1);
+        static const int ok[] = {0,2,4,11,22,12,18,24,36,48,72,96,108};
+        int valid = 0; for (unsigned i = 0; i < sizeof ok / sizeof *ok; i++) valid |= ok[i] == r;
+        if (!valid) { sendf(fd, "ERR\tunknown rate\nEND\n"); goto out; }
+        pthread_mutex_lock(&mu); rate_override = r; pthread_mutex_unlock(&mu);
+        sendf(fd, "OK\nEND\n");
+    } else if (!strcmp(req, "TXPOWER") && arg1) {
+        int p = atoi(arg1); if (p > 31 || p < -1) p = -1;
+        pthread_mutex_lock(&mu); txpower_req = p; pthread_mutex_unlock(&mu);
+        sendf(fd, "OK\nEND\n");
+    } else if (!strcmp(req, "QUIT")) {
+        sendf(fd, "OK\nEND\n"); running = 0;
+    } else sendf(fd, "ERR\tunknown request\nEND\n");
+out:
+    memset(req, 0, sizeof req);
+}
+
+static void *control(void *arg) {
+    int s = *(int *)arg;
+    while (running) {
+        int c = accept(s, NULL, NULL);
+        if (c < 0) { if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue; break; }
+        struct timeval tv = {5, 0};
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        handle_client(c);
+        close(c);
+    }
+    return NULL;
+}
+
+static int control_listen(void) {
+    int s = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+    if (s < 0) return -1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in a; memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET; a.sin_port = htons(CTL_PORT); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 8)) { close(s); return -1; }
+    struct timeval tv = {0, 250000};            /* accept() wakes up to see shutdown */
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    return s;
+}
+
+/* ---------- main loop ---------- */
+static void go_down(int say_goodbye) {
+    if (link_up && say_goodbye) wlan_leave(&L);
+    link_up = 0; rt_set_led(&D, 0);
+}
+
+static void apply_controls(void) {
+    pthread_mutex_lock(&mu);
+    int ro = rate_override, tp = txpower_req;
+    pthread_mutex_unlock(&mu);
+    if (link_up) rt_tune_rx(&D, L.rssi);
+    if (tp != D.txpower && link_up) {
+        D.txpower = tp; rt_set_channel(&D, L.ch);
+        if (tp >= 0) printf("TX power %d\n", tp); else printf("TX power: EEPROM value\n");
+    }
+    /* Data rate: picked from signal strength (the RT2570 reports no per-frame TX
+     * status, so there is no retry feedback to adapt on). */
+    int want = ro ? ro : fixed_rate ? L.data_rate :
+               L.rssi >= -65 ? RATE_54M : L.rssi >= -70 ? RATE_36M : L.rssi >= -75 ? RATE_24M :
+               L.rssi >= -80 ? RATE_11M : L.rssi >= -85 ? RATE_5M5 : RATE_1M;
+    if (want != L.data_rate) {
+        L.data_rate = want;
+        if (link_up) printf("Data rate %g Mb/s (%s, signal %d dBm)\n", want / 2.0, ro ? "manual" : "auto", L.rssi);
+    }
+}
+
 int main(int argc, char **argv) {
-    if (argc < 2) { fprintf(stderr, "usage: sudo rt2570d SSID\n"); return 2; }
     if (geteuid() != 0) { fprintf(stderr, "rt2570d needs root (it creates a network interface): run with sudo\n"); return 2; }
+    setvbuf(stdout, NULL, _IOLBF, 0);
     memset(&L, 0, sizeof L);
-    strncpy(L.ssid, argv[1], 32);
     L.verbose = 1;
     L.data_rate = RATE_11M;
-    int fixed_rate = 0;
     if (getenv("RT2570_RATE")) { L.data_rate = atoi(getenv("RT2570_RATE")); fixed_rate = 1; }
 
-    char pass[128];
-    if (read_passphrase("WPA2 passphrase (empty for an open network): ", pass, sizeof pass) == 0 && pass[0]) {
-        size_t pl = strlen(pass);
-        if (pl < 8 || pl > 63) { fprintf(stderr, "passphrase must be 8-63 characters\n"); return 2; }
-        pbkdf2_sha1(pass, (const uint8_t *)L.ssid, strlen(L.ssid), 4096, L.pmk, 32);
-        L.have_pmk = 1;
-    }
-    memset(pass, 0, sizeof pass);
+    if (argc >= 2) {
+        snprintf(L.ssid, sizeof L.ssid, "%s", argv[1]);
+        char pass[128];
+        if (read_passphrase("WPA2 passphrase (empty for an open network): ", pass, sizeof pass) == 0 && pass[0]) {
+            size_t pl = strlen(pass);
+            if (pl < 8 || pl > 63) { fprintf(stderr, "passphrase must be 8-63 characters\n"); return 2; }
+            pbkdf2_sha1(pass, (const uint8_t *)L.ssid, strlen(L.ssid), 4096, L.pmk, 32);
+            L.have_pmk = 1;
+        }
+        memset(pass, 0, sizeof pass);
+        want_up = 1;
+    } else if (load_network() == 0) {
+        printf("Reconnecting to saved network \"%s\"\n", L.ssid);
+        want_up = 1;
+    } else printf("No network configured: waiting for the menu bar app (control port %d)\n", CTL_PORT);
 
-    rt2570 d; int r = rt_open(&d);
+    signal(SIGPIPE, SIG_IGN);
+    int ls = control_listen();
+    if (ls < 0) { fprintf(stderr, "control port %d busy: is another rt2570d running?\n", CTL_PORT); return 1; }
+
+    int r = rt_open(&D);
     if (r) { fprintf(stderr, "adapter not found or busy (%d)\n", r); return 1; }
-    L.d = &d;
-    if (rt_radio_on(&d)) { rt_close(&d); return 1; }
-    if (!getenv("RT2570_SYNC") && rt_async_start(&d)) fprintf(stderr, "async USB unavailable, using synchronous I/O\n");
+    L.d = &D;
+    if (rt_radio_on(&D)) { rt_close(&D); return 1; }
+    if (!getenv("RT2570_SYNC") && rt_async_start(&D)) fprintf(stderr, "async USB unavailable, using synchronous I/O\n");
 
     signal(SIGINT, on_signal); signal(SIGTERM, on_signal);
-    if (netif_open(&N, d.mac)) { fprintf(stderr, "could not create the network interface\n"); rt_radio_off(&d); rt_close(&d); return 1; }
+    if (netif_open(&N, D.mac)) { fprintf(stderr, "could not create the network interface\n"); rt_radio_off(&D); rt_close(&D); return 1; }
     printf("Interface %s created (MAC %02x:%02x:%02x:%02x:%02x:%02x)\n", N.name,
-           d.mac[0], d.mac[1], d.mac[2], d.mac[3], d.mac[4], d.mac[5]);
+           D.mac[0], D.mac[1], D.mac[2], D.mac[3], D.mac[4], D.mac[5]);
 
-    pthread_t th; pthread_create(&th, NULL, host_to_air, NULL);
+    pthread_t th, ct;
+    pthread_create(&th, NULL, host_to_air, NULL);
+    pthread_create(&ct, NULL, control, &ls);
+    if (!want_up) req_scan = 1;
 
-    int dhcp_started = 0; long last_stat = wlan_now_ms(); uint8_t eth[2048];
+    int dhcp_started = 0, fails = 0; long last_stat = wlan_now_ms(), last_ctl = 0, retry_at = 0;
+    uint8_t eth[2048];
     while (running) {
+        pthread_mutex_lock(&mu);
+        int rc = req_connect, rd = req_disconnect, rs = req_scan;
+        req_connect = req_disconnect = req_scan = 0;
+        if (rc) {
+            snprintf(L.ssid, sizeof L.ssid, "%s", new_ssid);
+            memcpy(L.pmk, new_pmk, 32); L.have_pmk = new_have_pmk; memset(new_pmk, 0, 32);
+        }
+        pthread_mutex_unlock(&mu);
+
+        if (rd || rc) {
+            if (link_up) printf("Disconnected from \"%s\"\n", L.ssid);
+            go_down(1);
+            want_up = rc; fails = 0; retry_at = 0; set_error("");
+            if (rd) { unlink(SAVED_NET); set_state("idle"); }
+        }
+        if (rs && !want_up) {
+            set_state("scanning");
+            wlan_bss tmp[64]; int n = wlan_scan(&D, tmp, 64, 120);
+            pthread_mutex_lock(&mu);
+            if (n >= 0) { memcpy(nets, tmp, sizeof(wlan_bss) * n); nnets = n; }
+            scan_gen++;
+            pthread_mutex_unlock(&mu);
+            set_state("idle");
+            if (n < 0) { fprintf(stderr, "USB error: adapter unplugged?\n"); break; }
+            continue;
+        }
+        if (!want_up) { usleep(100000); continue; }
+
         if (!link_up) {
+            if (wlan_now_ms() < retry_at) { usleep(100000); continue; }
+            set_state("connecting");
             printf("Connecting to \"%s\"...\n", L.ssid);
-            if (wlan_join(&L)) { sleep(2); continue; }
-            link_up = 1;
+            if (wlan_join(&L)) {
+                fails++;
+                set_error(L.rsn && !L.have_pmk ? "network needs a passphrase" :
+                          fails >= 3 && L.keys == 0 && L.rsn ? "could not connect: check the passphrase" :
+                          "could not connect");
+                retry_at = wlan_now_ms() + (fails < 5 ? 2000 : 10000);
+                continue;
+            }
+            link_up = 1; fails = 0; set_error(""); set_state("connected");
             printf("Link up (signal %d dBm).\n", L.rssi);
-            rt_set_led(&d, 1);
+            save_network();
+            rt_set_led(&D, 1);
             if (!dhcp_started) { netif_dhcp(&N); dhcp_started = 1; }
         }
         int len;
         r = wlan_poll(&L, eth, &len, 200);
         if (r == 1) { netif_write(&N, eth, len); rx_frames++; }
-        else if (r == -2) { link_up = 0; rt_set_led(&d, 0); }
-        else if (r == -1) { fprintf(stderr, "USB error: adapter unplugged?\n"); break; }
-        /* Data rate: picked from signal strength (the RT2570 reports no per-frame TX
-         * status, so there is no retry feedback to adapt on). Override live with
-         * echo <rate in 500 kb/s units, 0 = auto> > /tmp/rt2570d.rate */
-        static long last_ctl; static int override_rate;
-        if (wlan_now_ms() - last_ctl > 1000) {
-            last_ctl = wlan_now_ms();
-            if (link_up) rt_tune_rx(&d, L.rssi);
-            /* echo <0..31, or -1 for the EEPROM value> > /tmp/rt2570d.txpower */
-            FILE *pf = fopen("/tmp/rt2570d.txpower", "r"); int np = -1;
-            if (pf) { if (fscanf(pf, "%d", &np) != 1) np = -1; fclose(pf); }
-            if (np > 31) np = -1;
-            if (np != d.txpower && link_up) {
-                d.txpower = np; rt_set_channel(&d, L.ch);
-                printf("TX power %s%d\n", np < 0 ? "EEPROM default, was " : "", np < 0 ? d.eeprom[0x1e * 2 + L.ch - 1] : np);
-            }
-            FILE *cf = fopen("/tmp/rt2570d.rate", "r");
-            int nr = 0;
-            if (cf) { if (fscanf(cf, "%d", &nr) != 1) nr = 0; fclose(cf); }
-            if (nr == 2 || nr == 4 || nr == 11 || nr == 22 || nr == 12 || nr == 18 || nr == 24 ||
-                nr == 36 || nr == 48 || nr == 72 || nr == 96 || nr == 108) override_rate = nr;
-            else override_rate = 0;
-            int want = override_rate ? override_rate : fixed_rate ? L.data_rate :
-                       L.rssi >= -65 ? RATE_54M : L.rssi >= -70 ? RATE_36M : L.rssi >= -75 ? RATE_24M :
-                       L.rssi >= -80 ? RATE_11M : L.rssi >= -85 ? RATE_5M5 : RATE_1M;
-            if (want != L.data_rate) {
-                L.data_rate = want;
-                printf("Data rate %g Mb/s (%s, signal %d dBm)\n", want / 2.0, override_rate ? "manual" : "auto", L.rssi);
-            }
-        }
-        if (wlan_now_ms() - last_stat > 10000) {
-            printf("[stats] signal %d dBm, rate %g Mb/s, R17 0x%02x, %lu frames in, %lu frames out\n", L.rssi, L.data_rate / 2.0, d.r17, rx_frames, tx_frames);
+        else if (r == -2) { go_down(0); set_state("connecting"); }
+        else if (r == -1) { fprintf(stderr, "USB error: adapter unplugged?\n"); set_error("adapter unplugged"); break; }
+
+        if (wlan_now_ms() - last_ctl > 1000) { last_ctl = wlan_now_ms(); apply_controls(); }
+        if (link_up && wlan_now_ms() - last_stat > 10000) {
+            printf("[stats] signal %d dBm, rate %g Mb/s, R17 0x%02x, %lu frames in, %lu frames out\n", L.rssi, L.data_rate / 2.0, D.r17, rx_frames, tx_frames);
             last_stat = wlan_now_ms();
         }
     }
     printf("\nShutting down...\n");
     running = 0;
     pthread_join(th, NULL);       /* reader wakes within 250 ms */
-    if (link_up) wlan_leave(&L);
-    rt_set_led(&d, 0);
+    pthread_join(ct, NULL);       /* accept wakes within 250 ms */
+    close(ls);
+    go_down(1);
     netif_close(&N);
-    rt_radio_off(&d);
-    rt_close(&d);
+    rt_radio_off(&D);
+    rt_close(&D);
     return 0;
 }
