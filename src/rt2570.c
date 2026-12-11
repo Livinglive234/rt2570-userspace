@@ -292,28 +292,7 @@ int rt_config_bss(rt2570 *d, const uint8_t b[6], uint16_t basic, int short_slot)
         r = (r & ~0x0007) | (1 << 1);              /* TSF_SYNC=1 (infra), counter off: as Linux */
         wr(d, TXRX_CSR19, r);
     }
-    /* ---- experiment knobs (RT2570_EXP=bitmask) while chasing missing ACKs ---- */
-    const char *e = getenv("RT2570_EXP"); unsigned x = e ? (unsigned)strtoul(e, NULL, 0) : 0;
-    if (x & 1) {   /* MAC + BSSID via one 6-byte multiwrite, exactly as Linux */
-        uint8_t m6[6]; memcpy(m6, d->mac, 6);
-        libusb_control_transfer(d->h, 0x40, USB_MULTI_WRITE, 0, 0x0404, m6, 6, TMO);
-        memcpy(m6, b, 6);
-        libusb_control_transfer(d->h, 0x40, USB_MULTI_WRITE, 0, 0x040a, m6, 6, TMO);
-    }
-    if (x & 2) wr(d, 0x0454, rd(d, 0x0454) | 0x0004);          /* short-preamble ACKs */
-    if (x & 4) {   /* HW antenna diversity for TX and RX */
-        d->ant_tx = 3; d->ant_rx = 3; config_antenna(d);
-    }
-    if (x & 64)  { d->ant_tx = 2; d->ant_rx = 2; config_antenna(d); }   /* antenna B both ways */
-    if (x & 128) { d->ant_tx = 2; config_antenna(d); }                  /* TX on B only */
-    if (x & 256) wr(d, TXRX_CSR0, (rd(d, TXRX_CSR0) & 0xe007) | (24 << 3) | (0xf << 9)); /* vendor TXRX_CSR0 */
-    if (x & 512) wr(d, MAC_CSR8, 0x0780);                                               /* vendor max frame */
-    if (x & 1024) bbp_write(d, 17, 0x48);                                               /* vendor R17 */
-    if (x & 8) wr(d, MAC_CSR11, 0x0002);                        /* keep init's MAC_CSR11 */
-    if (x & 16) wr(d, TXRX_CSR21, 0xe78f), wr(d, 0x0468, 3);    /* TXRX_CSR20 bcn offset as Linux */
-    if (x & 32) {   /* write config again after a re-wake, in case the state change reset it */
-        wr(d, 0x0402, (rd(d, 0x0402) & ~7) | 4);
-    }
+    if (d->short_pre) wr(d, 0x0454, rd(d, 0x0454) | 0x0004);  /* TXRX_CSR10: ACK with short preamble */
     return 0;
 }
 
@@ -339,6 +318,9 @@ int rt_recv(rt2570 *d, uint8_t *buf, rt_rx *out, unsigned timeout_ms) {
     out->ofdm = (w0 & 0x40) != 0;
     out->signal = (w1 >> 8) & 0xff;
     out->data = buf;
+    out->hw_decrypted = (w0 & 0x100) != 0;          /* RXD_W0_CIPHER */
+    out->hw_cipher_err = (w0 & 0x200) != 0;         /* RXD_W0_CIPHER_ERROR */
+    if (out->hw_decrypted) memcpy(out->iv, desc + 8, 8);   /* RXD_W2 IV, RXD_W3 EIV */
     return 1;
 }
 
@@ -351,18 +333,19 @@ static int ofdm_plcp(int rate) {
 }
 
 static int tx_enqueue(rt2570 *d, const uint8_t *buf, int len);
-int rt_send(rt2570 *d, const uint8_t *frame, int len, int rate, int ack) {
+static int send_ex(rt2570 *d, const uint8_t *frame, int len, int rate, int ack, int key, int hdrlen) {
     static uint8_t buf[TXD_SIZE + 2400 + 4];
     if (len <= 0 || len > 2346) return -1;
-    int flen = len + 4;                          /* incl. FCS */
+    int flen = len + 4 + (key >= 0 ? 8 : 0);     /* on air: incl. FCS and the MIC the chip appends */
     int ofdm = ofdm_plcp(rate) >= 0;
     uint32_t w0 = 0, w1 = 0, w2 = 0;
     w0 |= 7u << 4;                               /* retry limit */
     if (ack) w0 |= 1u << 9;
+    if (key >= 0) { w0 |= 1u << 29 | (uint32_t)(key & 3) << 30; w1 |= (uint32_t)hdrlen & 0x3f; }  /* CIPHER, KEY_ID, IV_OFFSET */
     if (ofdm) w0 |= 1u << 11;
     w0 |= 1u << 12;                              /* new sequence number */
     w0 |= (uint32_t)len << 16;
-    w1 = 2u << 6 | 5u << 8 | 10u << 12;         /* AIFS 2, CWmin 5, CWmax 10 */
+    w1 |= 2u << 6 | 5u << 8 | 10u << 12;        /* AIFS 2, CWmin 5, CWmax 10 */
     if (ofdm) {
         w2 = (uint32_t)ofdm_plcp(rate) | 0x04u << 8 /* SERVICE, as Linux */ | (uint32_t)(flen & 0x3f) << 16 | (uint32_t)((flen >> 6) & 0x3f) << 24;
     } else {
@@ -373,10 +356,12 @@ int rt_send(rt2570 *d, const uint8_t *frame, int len, int rate, int ack) {
         us = flen * 80 / br;
         int res = flen * 80 % br;
         if (res) { us++; if (br == 110 && res <= 30) svc |= 0x80; } /* length extension */
+        if (d->short_pre && rate != RATE_1M) sig |= 0x08;           /* short preamble */
         w2 = (uint32_t)sig | (uint32_t)svc << 8 | (uint32_t)(us & 0xff) << 16 | (uint32_t)((us >> 8) & 0xff) << 24;
     }
     memset(buf, 0, TXD_SIZE);
     for (int i = 0; i < 4; i++) { buf[i] = w0 >> 8*i; buf[4+i] = w1 >> 8*i; buf[8+i] = w2 >> 8*i; }
+    if (key >= 0) memcpy(buf + 12, frame + hdrlen, 8);   /* TXD_W3 IV, TXD_W4 EIV: the CCMP header */
     memcpy(buf + TXD_SIZE, frame, len);
     int total = TXD_SIZE + len;
     if (total & 1) buf[total++] = 0;
@@ -385,6 +370,13 @@ int rt_send(rt2570 *d, const uint8_t *frame, int len, int rate, int ack) {
     int sent = 0;
     int r = libusb_bulk_transfer(d->h, d->ep_out, buf, total, &sent, TMO);
     return (r == 0 && sent == total) ? 0 : -1;
+}
+
+int rt_send(rt2570 *d, const uint8_t *frame, int len, int rate, int ack) {
+    return send_ex(d, frame, len, rate, ack, -1, 0);
+}
+int rt_send_hwccmp(rt2570 *d, const uint8_t *frame, int len, int hdrlen, int key, int rate) {
+    return send_ex(d, frame, len, rate, 1, key, hdrlen);
 }
 
 /* ---------- asynchronous USB I/O ----------
@@ -587,3 +579,23 @@ void rt_set_led(rt2570 *d, int link) {
 }
 
 unsigned long rt_rx_dropped(rt2570 *d) { return d->as ? d->as->dropped : 0; }
+
+int rt_tx_stats(rt2570 *d, unsigned c[4]) {
+    for (int i = 0; i < 4; i++) c[i] = rd(d, (uint16_t)(0x04ec + 2 * i));   /* STA_CSR6..9 */
+    return 0;
+}
+
+/* Key entries are 16 bytes at SEC_CSR0 (0x0480) + 16*idx. TXRX_CSR0 (0x0440): algorithm in
+ * bits 0-2 (4 = AES-CCMP), IV offset (header length) in bits 3-8, valid-key mask in 9-12. */
+void rt_set_keys(rt2570 *d, const uint8_t *tk, const uint8_t *gtk, int gtkid) {
+    uint16_t r = rd(d, 0x0440) & ~0x1fff;
+    if (!tk) { wr(d, 0x0440, r); d->hwcrypt = 0; return; }
+    uint16_t mask = 1;
+    for (int i = 0; i < 8; i++) wr(d, (uint16_t)(0x0480 + 2 * i), (uint16_t)(tk[2*i] | tk[2*i+1] << 8));
+    if (gtk && gtkid >= 1 && gtkid <= 3) {
+        for (int i = 0; i < 8; i++) wr(d, (uint16_t)(0x0480 + 16 * gtkid + 2 * i), (uint16_t)(gtk[2*i] | gtk[2*i+1] << 8));
+        mask |= (uint16_t)(1u << gtkid);
+    }
+    wr(d, 0x0440, r | 4 | 24 << 3 | mask << 9);
+    d->hwcrypt = 1;
+}

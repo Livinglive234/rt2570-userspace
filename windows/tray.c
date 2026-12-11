@@ -27,6 +27,7 @@
 #define ID_START      103
 #define ID_STOP       104
 #define ID_EXIT       105
+#define ID_OPT0       110           /* + index into opts[] */
 #define ID_RATE0      200           /* + index into rates[] */
 #define ID_NET0       300           /* + index into nets */
 #define ID_LIST       400
@@ -34,7 +35,7 @@
 
 typedef struct { char ssid[33]; int signal, ch, secure; } net;
 typedef struct { int ok; char state[16], ssid[33], ip[32], mac[24], bssid[24], iface[32], mode[8], error[128];
-                 int signal, ch, rate, secure; unsigned long rx, tx; } status;
+                 int signal, ch, rate, secure, opt[3], retry; unsigned long rx, tx; } status;
 typedef struct { int n; net nets[64]; } scanres;
 
 static HINSTANCE hinst;
@@ -44,6 +45,8 @@ static status st;
 static scanres nets;
 static volatile LONG scanning;
 static const int rates[] = {0, 2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108};
+static const char *opts[] = {"adaptive", "shortpre", "hwcrypt"};
+static const wchar_t *opt_titles[] = {L"Adjust Rate from Retries", L"Short Preamble", L"Hardware Encryption"};
 
 /* ---------- control client ---------- */
 
@@ -103,6 +106,9 @@ static void get_status(status *o) {
         else if (!strcmp(f[0], "secure")) o->secure = atoi(v);
         else if (!strcmp(f[0], "rx_frames")) o->rx = strtoul(v, NULL, 10);
         else if (!strcmp(f[0], "tx_frames")) o->tx = strtoul(v, NULL, 10);
+        else if (!strcmp(f[0], "tx_retry_pct")) o->retry = atoi(v);
+        else if (!strncmp(f[0], "opt_", 4))
+            for (int i = 0; i < 3; i++) if (!strcmp(f[0] + 4, opts[i])) o->opt[i] = atoi(v);
     }
 }
 
@@ -286,9 +292,9 @@ static void update_window(void) {
     if (!st.ok) _snwprintf(t, 1024, L"Driver not running.");
     else if (connected())
         _snwprintf(t, 1024, L"Connected to %s\r\nSignal %d dBm, channel %d, %s (%s)\r\nIP address %s on %s\r\n"
-                   L"Adapter %s, access point %s\r\nFrames in %lu, out %lu",
+                   L"Adapter %s, access point %s\r\nFrames in %lu, out %lu; sends retried %d%%",
                    ss, st.signal, st.ch, rt, !strcmp(st.mode, "manual") ? L"fixed" : L"automatic",
-                   ip[0] ? ip : L"(waiting for DHCP)", ifc, mac, bss, st.rx, st.tx);
+                   ip[0] ? ip : L"(waiting for DHCP)", ifc, mac, bss, st.rx, st.tx, st.retry < 0 ? 0 : st.retry);
     else if (!strcmp(st.state, "connecting")) _snwprintf(t, 1024, L"Connecting to %s...\r\n%s", ss, er);
     else _snwprintf(t, 1024, L"Not connected. Pick a network and press Join.\r\nAdapter %s", mac);
     t[1023] = 0;
@@ -381,6 +387,11 @@ static void tray_menu(void) {
             if (!i) AppendMenuW(rm, MF_SEPARATOR, 0, NULL);
         }
         AppendMenuW(m, MF_POPUP, (UINT_PTR)rm, L"Data Rate");
+        HMENU om = CreatePopupMenu();
+        for (int i = 0; i < 3; i++) AppendMenuW(om, MF_STRING | (st.opt[i] ? MF_CHECKED : 0), ID_OPT0 + i, opt_titles[i]);
+        AppendMenuW(om, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(om, MF_STRING | MF_GRAYED, 0, L"Experimental. Preamble/encryption reconnect.");
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)om, L"Speed Options");
         AppendMenuW(m, MF_STRING, ID_WINDOW, L"Status Window...");
         AppendMenuW(m, MF_SEPARATOR, 0, NULL);
         AppendMenuW(m, MF_STRING, ID_STOP, L"Stop Driver");
@@ -437,7 +448,9 @@ static LRESULT CALLBACK main_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         else if (id == ID_START) start_driver();
         else if (id == ID_STOP) command("QUIT\n");
         else if (id == ID_EXIT) DestroyWindow(h);
-        else if (id >= ID_RATE0 && id < ID_RATE0 + (int)(sizeof rates / sizeof *rates)) {
+        else if (id >= ID_OPT0 && id < ID_OPT0 + 3) {
+            char line[48]; _snprintf(line, sizeof line, "OPT\t%s\t%d\n", opts[id - ID_OPT0], !st.opt[id - ID_OPT0]); line[47] = 0; command(line);
+        } else if (id >= ID_RATE0 && id < ID_RATE0 + (int)(sizeof rates / sizeof *rates)) {
             char line[32]; _snprintf(line, sizeof line, "RATE\t%d\n", rates[id - ID_RATE0]); line[31] = 0; command(line);
         } else if (id >= ID_NET0 && id < ID_NET0 + nets.n) join(nets.nets[id - ID_NET0].ssid, nets.nets[id - ID_NET0].secure);
         return 0;

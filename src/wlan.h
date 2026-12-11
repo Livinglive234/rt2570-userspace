@@ -11,6 +11,8 @@ typedef struct {
     uint8_t pmk[32]; int have_pmk;
     int verbose;
     int data_rate;                 /* RATE_* for data frames */
+    int opt_shortpre;              /* use short preamble if the AP allows it */
+    int opt_hwcrypt;               /* let the chip do CCMP */
 
     /* BSS */
     int ch, rsn; uint8_t bssid[6]; uint16_t cap, basic; uint8_t rates[16]; int nrates;

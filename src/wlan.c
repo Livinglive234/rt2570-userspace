@@ -202,9 +202,15 @@ static void send_ccmp(wlan_link *l, const uint8_t *da, const uint8_t *payload, i
     memcpy(f + n, l->bssid, 6); n += 6; memcpy(f + n, l->d->mac, 6); n += 6; memcpy(f + n, da, 6); n += 6;
     f[n++] = 0; f[n++] = 0;
     uint64_t p = l->tx_pn++;
+    int hw = l->d->hwcrypt;
     uint8_t ph[8] = { (uint8_t)p, (uint8_t)(p >> 8), 0, 0x20,
                       (uint8_t)(p >> 16), (uint8_t)(p >> 24), (uint8_t)(p >> 32), (uint8_t)(p >> 40) };
     memcpy(f + n, ph, 8); n += 8;
+    if (hw) {                                          /* the chip encrypts and adds the MIC */
+        memcpy(f + n, payload, plen); n += plen;
+        rt_send_hwccmp(l->d, f, n, 24, 0, rate);
+        unlock(); return;
+    }
     nonce[0] = 0; memcpy(nonce + 1, l->d->mac, 6);
     for (int i = 0; i < 6; i++) nonce[7 + i] = (uint8_t)(p >> (8 * (5 - i)));
     aad[0] = f[0] & 0x8f; aad[1] = (uint8_t)((f[1] & ~0x38) | 0x40);
@@ -242,6 +248,7 @@ static int extract_gtk(wlan_link *l, const uint8_t *e) {
         if (id == 0xdd && len == 0) break;
         if (id == 0xdd && len == 22 && !memcmp(kd + i + 2, "\x00\x0f\xac\x01", 4)) {
             l->gtkid = kd[i+6] & 3; memcpy(l->gtk, kd + i + 8, 16); l->rx_pn_gc = 0;
+            if (l->d->hwcrypt) rt_set_keys(l->d, l->ptk + 32, l->gtk, l->gtkid);
             return 0;
         }
         i += 2 + len;
@@ -312,6 +319,8 @@ int wlan_join(wlan_link *l) {
     if (find_ap(l)) { LOG("network \"%s\" not found\n", l->ssid); return -1; }
     if (l->rsn && !l->have_pmk) { LOG("network needs a passphrase\n"); return -1; }
     rt_set_channel(l->d, l->ch);
+    rt_set_keys(l->d, NULL, NULL, 0);
+    l->d->short_pre = l->opt_shortpre && (l->cap & 0x0020);
     rt_config_bss(l->d, l->bssid, l->basic, (l->cap & 0x0400) != 0);
 
     for (int tries = 0; tries < 5; tries++) {
@@ -339,6 +348,8 @@ int wlan_join(wlan_link *l) {
     LOG("Associated, AID %u\n", (resp[28] | resp[29] << 8) & 0x3fff);
 
     if (l->rsn && four_way(l)) return -1;
+    if (l->rsn && l->opt_hwcrypt) { rt_set_keys(l->d, l->ptk + 32, l->gtk, l->gtkid); LOG("Hardware encryption on\n"); }
+    if (l->d->short_pre) LOG("Short preamble on\n");
     l->last_beacon_ms = wlan_now_ms();
     l->last_rx_seq = 0xffff;
     return 0;
@@ -348,6 +359,7 @@ void wlan_leave(wlan_link *l) {
     uint8_t f[26];
     mgmt_hdr(f, 0xc0, l->bssid, l->d->mac, l->bssid); f[24] = 3; f[25] = 0;
     send_locked(l, f, 26, RATE_1M, 1);
+    rt_set_keys(l->d, NULL, NULL, 0);
     l->keys = 0;
     memset(l->ptk, 0, sizeof l->ptk); memset(l->gtk, 0, sizeof l->gtk);
 }
@@ -414,7 +426,21 @@ int wlan_poll(wlan_link *l, uint8_t *eth, int *len, unsigned timeout_ms) {
         if (!group) l->last_rx_seq = seq;
         int h = (g[0] & 0x80) ? 26 : 24, plen;
         const uint8_t *body;
-        if (g[1] & 0x40) {
+        if ((g[1] & 0x40) && rx.hw_decrypted) {          /* the chip already decrypted it */
+            if (!l->keys) continue;
+            if (rx.hw_cipher_err) { l->rx_mic++; continue; }
+            const uint8_t *iv = rx.iv;
+            if (group && ((iv[3] >> 6) & 3) != l->gtkid) continue;
+            uint64_t pn = (uint64_t)iv[0] | (uint64_t)iv[1] << 8 | (uint64_t)iv[4] << 16 | (uint64_t)iv[5] << 24 |
+                          (uint64_t)iv[6] << 32 | (uint64_t)iv[7] << 40;
+            uint64_t *last = group ? &l->rx_pn_gc : &l->rx_pn_uc;
+            if (pn <= *last) { l->rx_replay++; continue; }
+            *last = pn;
+            /* Linux says the chip strips the CCMP header and MIC; accept either layout */
+            body = g + h;
+            if (memcmp(body, "\xaa\xaa\x03", 3) && flen >= h + 8 + 3 && !memcmp(g + h + 8, "\xaa\xaa\x03", 3)) body += 8;
+            plen = flen - (int)(body - g);
+        } else if (g[1] & 0x40) {
             if (!l->keys) continue;
             if (group && ((g[h+3] >> 6) & 3) != l->gtkid) continue;
             uint64_t pn;

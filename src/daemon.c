@@ -14,6 +14,10 @@
  *   DISCONNECT                 -> OK (also forgets the saved network)
  *   RATE<TAB>n                 -> OK  (TX rate in 500 kb/s units, 0 = automatic)
  *   TXPOWER<TAB>n              -> OK  (0..31, -1 = EEPROM value)
+ *   R17<TAB>n                  -> OK  (receive gain, 0 = automatic)
+ *   OPT<TAB>name<TAB>0|1       -> OK  (adaptive: rate from TX retries; shortpre: short
+ *                                 preamble; hwcrypt: chip does CCMP). Saved; shortpre and
+ *                                 hwcrypt reconnect to take effect.
  *   QUIT                       -> OK, then the daemon disconnects and exits
  * The port only listens on loopback, so any local user can control the adapter. */
 #include "rt2570.h"
@@ -42,6 +46,7 @@
 #define STATE_DIR "/var/lib/rt2570d"
 #endif
 #define SAVED_NET STATE_DIR "/network"
+#define SAVED_OPT STATE_DIR "/options"
 
 static volatile int running = 1, link_up = 0;
 static wlan_link L; static netif N; static rt2570 D;
@@ -55,6 +60,70 @@ static char new_ssid[33]; static uint8_t new_pmk[32]; static int new_have_pmk;
 static int rate_override, txpower_req = -1, fixed_rate;
 static wlan_bss nets[64]; static int nnets;
 static char state[16] = "idle", last_error[128];
+static int opt_adaptive, opt_shortpre, opt_hwcrypt, req_reconnect;
+static int tx_retry_pct = -1;                 /* last second's retried+failed share of TX */
+
+static void save_options(void) {
+    mkdir(STATE_DIR, 0700);
+    FILE *f = fopen(SAVED_OPT, "w");
+    if (f) { fprintf(f, "adaptive %d\nshortpre %d\nhwcrypt %d\n", opt_adaptive, opt_shortpre, opt_hwcrypt); fclose(f); }
+}
+static void load_options(void) {
+    FILE *f = fopen(SAVED_OPT, "r"); char k[32]; int v;
+    if (!f) return;
+    while (fscanf(f, "%31s %d", k, &v) == 2) {
+        if (!strcmp(k, "adaptive")) opt_adaptive = v != 0;
+        else if (!strcmp(k, "shortpre")) opt_shortpre = v != 0;
+        else if (!strcmp(k, "hwcrypt")) opt_hwcrypt = v != 0;
+    }
+    fclose(f);
+}
+
+/* ---------- TX rate control from the chip's retry counters ----------
+ * A port of the dynamic rate switching in Ralink's rt2570 driver (MlmeCheckForRoaming /
+ * DRS in mlme.c): per rate, a "quality" score rises on high retry ratios and falls on
+ * clean seconds; move down when the current rate is bad, up when both it and the next
+ * rate look good, with a penalty against bouncing straight back up. */
+static const int drs_rate[12] = {2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108};
+static const int drs_down[12] = {0, 0, 1, 2, 3, 4, 3, 6, 7, 8, 9, 10};
+static const int drs_up[12]   = {1, 2, 3, 6, 5, 6, 7, 8, 9, 10, 11, 11};
+static const int per_up[12]   = {40, 40, 35, 20, 20, 20, 20, 16, 10, 16, 10, 6};
+static const int per_down[12] = {50, 50, 45, 45, 35, 35, 35, 35, 25, 25, 25, 13};
+#define DRS_WORST 4
+#define DRS_PENALTY 8
+static int drs_q[12], drs_penalty, drs_stable;
+
+static int drs_index(int rate) { for (int i = 0; i < 12; i++) if (drs_rate[i] == rate) return i; return 3; }
+static void drs_reset(void) { memset(drs_q, 0, sizeof drs_q); drs_penalty = drs_stable = 0; }
+
+static int drs_step(int rate, const unsigned c[4]) {
+    int cur = drs_index(rate), up = drs_up[cur], down = drs_down[cur];
+    unsigned total = c[0] + c[1] + c[2] + c[3], retry_ok = c[1] + c[2], fail = c[3];
+    unsigned real_ok = total > fail ? total - fail : 0;
+    int upgrade = 0;
+    if (total > 15) {
+        unsigned err = (retry_ok + fail) * 100 / total;
+        if ((int)err >= per_down[cur]) drs_q[cur] = DRS_WORST;
+        else if ((int)err <= per_up[cur]) upgrade = 1;
+    } else if (fail) {
+        if (fail <= 1 && real_ok + retry_ok) { drs_q[cur] += 2; if (drs_q[cur] > DRS_WORST) drs_q[cur] = DRS_WORST; }
+        else drs_q[cur] = DRS_WORST;
+    } else if (real_ok > retry_ok) upgrade = 1;
+    if (upgrade) {
+        if (drs_q[cur]) drs_q[cur]--;
+        if (drs_penalty) drs_penalty--;
+        else if (drs_q[up]) drs_q[up]--;
+    }
+    int next = cur;
+    if (drs_q[cur] >= DRS_WORST && down != cur) next = down;
+    else if (drs_q[cur] <= 0 && drs_q[up] <= 0 && up != cur && !drs_penalty) next = up;
+    if (next > cur) { drs_reset(); }
+    else if (next < cur) {
+        drs_penalty = drs_stable < 4 ? DRS_PENALTY : drs_stable < 8 ? 2 : 0;
+        drs_stable = 0; drs_q[next] = 0;
+    } else drs_stable++;
+    return drs_rate[next];
+}
 
 static void set_state(const char *s) { pthread_mutex_lock(&mu); snprintf(state, sizeof state, "%s", s); pthread_mutex_unlock(&mu); }
 static void set_error(const char *s) { pthread_mutex_lock(&mu); snprintf(last_error, sizeof last_error, "%s", s); pthread_mutex_unlock(&mu); }
@@ -140,9 +209,11 @@ static void handle_client(int fd) {
             sendf(fd, "signal\t%d\nchannel\t%d\nrate\t%d\nrate_mode\t%s\nbssid\t%02x:%02x:%02x:%02x:%02x:%02x\nsecure\t%d\n",
                   L.rssi, L.ch, L.data_rate, rate_override ? "manual" : "auto",
                   L.bssid[0], L.bssid[1], L.bssid[2], L.bssid[3], L.bssid[4], L.bssid[5], L.rsn);
-        sendf(fd, "iface\t%s\nip\t%s\nmac\t%02x:%02x:%02x:%02x:%02x:%02x\nrx_frames\t%lu\ntx_frames\t%lu\nr17\t0x%02x\ntxpower\t%d\nerror\t%s\nEND\n",
+        sendf(fd, "iface\t%s\nip\t%s\nmac\t%02x:%02x:%02x:%02x:%02x:%02x\nrx_frames\t%lu\ntx_frames\t%lu\nr17\t0x%02x\ntxpower\t%d\nerror\t%s\n"
+              "opt_adaptive\t%d\nopt_shortpre\t%d\nopt_hwcrypt\t%d\nshortpre_active\t%d\nhwcrypt_active\t%d\ntx_retry_pct\t%d\nEND\n",
               N.name, ip, D.mac[0], D.mac[1], D.mac[2], D.mac[3], D.mac[4], D.mac[5],
-              rx_frames, tx_frames, D.r17, D.txpower, last_error);
+              rx_frames, tx_frames, D.r17, D.txpower, last_error,
+              opt_adaptive, opt_shortpre, opt_hwcrypt, link_up && D.short_pre, link_up && D.hwcrypt, tx_retry_pct);
         pthread_mutex_unlock(&mu);
     } else if (!strcmp(req, "SCAN")) {
         pthread_mutex_lock(&mu);
@@ -187,6 +258,15 @@ static void handle_client(int fd) {
         sendf(fd, "OK\nEND\n");
     } else if (!strcmp(req, "R17") && arg1) {        /* receive gain: 0 = automatic */
         D.r17_fixed = (int)strtol(arg1, NULL, 0) & 0x7f;
+        sendf(fd, "OK\nEND\n");
+    } else if (!strcmp(req, "OPT") && arg1 && arg2) {
+        int v = atoi(arg2) != 0, *o = !strcmp(arg1, "adaptive") ? &opt_adaptive : !strcmp(arg1, "shortpre") ? &opt_shortpre :
+                                      !strcmp(arg1, "hwcrypt") ? &opt_hwcrypt : NULL;
+        if (!o) { sendf(fd, "ERR\tunknown option\nEND\n"); goto out; }
+        pthread_mutex_lock(&mu);
+        if (*o != v) { *o = v; if (o != &opt_adaptive) req_reconnect = 1; }
+        pthread_mutex_unlock(&mu);
+        save_options();
         sendf(fd, "OK\nEND\n");
     } else if (!strcmp(req, "QUIT")) {
         sendf(fd, "OK\nEND\n"); running = 0;
@@ -237,12 +317,20 @@ static void apply_controls(void) {
     }
     /* Data rate: picked from signal strength (the RT2570 reports no per-frame TX
      * status, so there is no retry feedback to adapt on). */
-    int want = ro ? ro : fixed_rate ? L.data_rate :
-               L.rssi >= -65 ? RATE_54M : L.rssi >= -70 ? RATE_36M : L.rssi >= -75 ? RATE_24M :
-               L.rssi >= -80 ? RATE_11M : L.rssi >= -85 ? RATE_5M5 : RATE_1M;
+    unsigned c[4] = {0, 0, 0, 0};
+    if (link_up) rt_tx_stats(&D, c);                 /* read every second: the chip clears on read */
+    unsigned total = c[0] + c[1] + c[2] + c[3];
+    tx_retry_pct = total ? (int)((c[1] + c[2] + c[3]) * 100 / total) : -1;
+    int want;
+    if (ro) want = ro;
+    else if (fixed_rate) want = L.data_rate;
+    else if (opt_adaptive && link_up) want = drs_step(L.data_rate, c);
+    else want = L.rssi >= -65 ? RATE_54M : L.rssi >= -70 ? RATE_36M : L.rssi >= -75 ? RATE_24M :
+                L.rssi >= -80 ? RATE_11M : L.rssi >= -85 ? RATE_5M5 : RATE_1M;
     if (want != L.data_rate) {
         L.data_rate = want;
-        if (link_up) printf("Data rate %g Mb/s (%s, signal %d dBm)\n", want / 2.0, ro ? "manual" : "auto", L.rssi);
+        if (link_up) printf("Data rate %g Mb/s (%s, signal %d dBm, %d%% retried)\n", want / 2.0,
+                            ro ? "manual" : opt_adaptive ? "adaptive" : "auto", L.rssi, tx_retry_pct);
     }
 }
 
@@ -254,6 +342,7 @@ int main(int argc, char **argv) {
     L.data_rate = RATE_11M;
     if (getenv("RT2570_RATE")) { L.data_rate = atoi(getenv("RT2570_RATE")); fixed_rate = 1; }
 
+    load_options();
     if (argc >= 2) {
         snprintf(L.ssid, sizeof L.ssid, "%s", argv[1]);
         char pass[128];
@@ -294,8 +383,9 @@ int main(int argc, char **argv) {
     uint8_t eth[2048];
     while (running) {
         pthread_mutex_lock(&mu);
-        int rc = req_connect, rd = req_disconnect, rs = req_scan;
-        req_connect = req_disconnect = req_scan = 0;
+        int rc = req_connect, rd = req_disconnect, rs = req_scan, rr = req_reconnect;
+        req_connect = req_disconnect = req_scan = req_reconnect = 0;
+        L.opt_shortpre = opt_shortpre; L.opt_hwcrypt = opt_hwcrypt;
         if (rc) {
             snprintf(L.ssid, sizeof L.ssid, "%s", new_ssid);
             memcpy(L.pmk, new_pmk, 32); L.have_pmk = new_have_pmk; memset(new_pmk, 0, 32);
@@ -308,6 +398,7 @@ int main(int argc, char **argv) {
             want_up = rc; fails = 0; retry_at = 0; set_error("");
             if (rd) { unlink(SAVED_NET); set_state("idle"); }
         }
+        if (rr && link_up && !rd && !rc) { printf("Reconnecting to apply settings\n"); go_down(1); }
         if (rs && !want_up) {
             set_state("scanning");
             wlan_bss tmp[64]; int n = wlan_scan(&D, tmp, 64, 120);
@@ -334,6 +425,8 @@ int main(int argc, char **argv) {
                 continue;
             }
             link_up = 1; fails = 0; set_error(""); set_state("connected");
+            drs_reset();
+            { unsigned c[4]; rt_tx_stats(&D, c); }       /* clear counts from the join */
             printf("Link up (signal %d dBm).\n", L.rssi);
             save_network();
             rt_set_led(&D, 1);
@@ -347,7 +440,7 @@ int main(int argc, char **argv) {
 
         if (wlan_now_ms() - last_ctl > 1000) { last_ctl = wlan_now_ms(); apply_controls(); }
         if (link_up && wlan_now_ms() - last_stat > 10000) {
-            printf("[stats] signal %d dBm, rate %g Mb/s, R17 0x%02x, %lu frames in, %lu frames out; lost: %lu ring, %lu crc, %lu dup, %lu mic, %lu replay\n", L.rssi, L.data_rate / 2.0, D.r17, rx_frames, tx_frames,
+            printf("[stats] signal %d dBm, rate %g Mb/s, TX retried %d%%, R17 0x%02x, %lu frames in, %lu frames out; lost: %lu ring, %lu crc, %lu dup, %lu mic, %lu replay\n", L.rssi, L.data_rate / 2.0, tx_retry_pct, D.r17, rx_frames, tx_frames,
                    rt_rx_dropped(&D), L.rx_crc, L.rx_dup, L.rx_mic, L.rx_replay);
             last_stat = wlan_now_ms();
         }

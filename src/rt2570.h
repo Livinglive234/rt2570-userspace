@@ -84,11 +84,14 @@ typedef struct {
     uint8_t eeprom[EEPROM_SIZE];
     uint16_t asic_rev; unsigned rf; int rssi_offset;
     int ant_tx, ant_rx;
-    int r17, large_rssi, r17_fixed;   /* r17_fixed: 0 = auto tuning, else forced value */          /* current RX tuning state */
+    int r17, large_rssi, r17_fixed;   /* RX tuning state; r17_fixed: 0 = auto, else forced value */
+    int short_pre;                /* send CCK (2-11 Mb/s) frames and ACKs with short preamble */
+    int hwcrypt;                  /* CCMP keys loaded into the chip */
     int txpower;                  /* -1 = EEPROM per-channel value, else 0..31 */
 } rt2570;
 
-typedef struct { int len; int rssi_dbm; int crc_err; int ofdm; int signal; const uint8_t *data; } rt_rx;
+typedef struct { int len; int rssi_dbm; int crc_err; int ofdm; int signal; const uint8_t *data;
+                 int hw_decrypted, hw_cipher_err; uint8_t iv[8]; } rt_rx;
 
 int  rt_open(rt2570 *d);
 /* Switch to queued asynchronous USB I/O (several RX/TX transfers in flight, an
@@ -108,6 +111,14 @@ int  rt_rx_enable(rt2570 *d, int promisc);
 void rt_tune_rx(rt2570 *d, int rssi_dbm);
 /* LED: 0 = off, 1 = link (solid, hardware blinks on activity). */
 unsigned long rt_rx_dropped(rt2570 *d);
+/* TX result counters since the last call (the chip clears them on read):
+ * c[0] sent first time, c[1] after one retry, c[2] after several, c[3] failed. */
+int  rt_tx_stats(rt2570 *d, unsigned c[4]);
+/* Hardware CCMP: pairwise TK in key entry 0, group key in entry gtkid. NULL tk = clear all. */
+void rt_set_keys(rt2570 *d, const uint8_t *tk, const uint8_t *gtk, int gtkid);
+/* Like rt_send, but for a frame carrying a CCMP header (unencrypted body, no MIC) that the
+ * chip encrypts with key entry `key`; hdrlen = 802.11 header length. */
+int  rt_send_hwccmp(rt2570 *d, const uint8_t *frame, int len, int hdrlen, int key, int rate);
 void rt_set_led(rt2570 *d, int link);
 /* Program BSSID, basic-rate bitmap (bit0=1M,1=2M,2=5.5M,3=11M,4..=OFDM 6..54) and
  * 802.11b/g timing; needed for the hardware to auto-ACK unicast frames. */

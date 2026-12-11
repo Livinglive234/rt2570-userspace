@@ -198,6 +198,16 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
             if r == 0 { rm.addItem(.separator()) }
         }
         let ri = NSMenuItem(title: "Data Rate", action: nil, keyEquivalent: ""); ri.submenu = rm; m.addItem(ri)
+        let om = NSMenu()
+        for (key, title) in [("adaptive", "Adjust Rate from Retries"), ("shortpre", "Short Preamble"), ("hwcrypt", "Hardware Encryption")] {
+            let i = NSMenuItem(title: title, action: #selector(toggleOption(_:)), keyEquivalent: "")
+            i.target = self; i.representedObject = key; i.state = st["opt_" + key] == "1" ? .on : .off
+            om.addItem(i)
+        }
+        om.addItem(.separator())
+        let note = NSMenuItem(title: "Experimental. Short Preamble and Hardware Encryption reconnect.", action: nil, keyEquivalent: "")
+        note.isEnabled = false; om.addItem(note)
+        let oi = NSMenuItem(title: "Speed Options", action: nil, keyEquivalent: ""); oi.submenu = om; m.addItem(oi)
         add(m, "Status Window…", #selector(showWindow))
         m.addItem(.separator())
         add(m, "Stop Driver", #selector(stopDriver))
@@ -253,6 +263,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
     }
 
     @objc func disconnect() { q.async { _ = Daemon.request(["DISCONNECT"]); DispatchQueue.main.async { self.refresh { self.rescan() } } } }
+    @objc func toggleOption(_ s: NSMenuItem) {
+        guard let key = s.representedObject as? String else { return }
+        let on = s.state == .on ? "0" : "1"
+        q.async { _ = Daemon.request(["OPT", key, on]); DispatchQueue.main.async { self.refresh() } }
+    }
     @objc func setRate(_ s: NSMenuItem) { let r = s.tag; q.async { _ = Daemon.request(["RATE", String(r)]); DispatchQueue.main.async { self.refresh() } } }
 
     @objc func startDriver() {
@@ -282,7 +297,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
 
     let rows: [(String, String)] = [("state", "Status"), ("ssid", "Network"), ("signal", "Signal"), ("channel", "Channel"),
                                     ("rate", "Data rate"), ("ip", "IP address"), ("iface", "Interface"), ("mac", "MAC address"),
-                                    ("bssid", "Access point"), ("frames", "Frames in / out"), ("r17", "Receive gain (R17)")]
+                                    ("bssid", "Access point"), ("frames", "Frames in / out"), ("tx_retry_pct", "Sends retried"),
+                                    ("options", "Speed options"), ("r17", "Receive gain (R17)")]
 
     @objc func showWindow() {
         if window == nil {
@@ -351,6 +367,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
             case "signal": v = v.isEmpty ? "" : "\(v) dBm"
             case "rate": if let r = Int(v) { v = rateText(r) + (st["rate_mode"] == "manual" ? " (fixed)" : " (automatic)") }
             case "frames": v = "\(st["rx_frames"] ?? "0") / \(st["tx_frames"] ?? "0")"
+            case "tx_retry_pct": v = (Int(v) ?? -1) < 0 ? "" : "\(v)% (last second)"
+            case "options":
+                var o = [String]()
+                if st["opt_adaptive"] == "1" { o.append("adaptive rate") }
+                if st["opt_shortpre"] == "1" { o.append(st["shortpre_active"] == "1" ? "short preamble" : "short preamble (AP doesn't allow)") }
+                if st["opt_hwcrypt"] == "1" { o.append(st["hwcrypt_active"] == "1" ? "hardware encryption" : "hardware encryption (when connected)") }
+                v = o.isEmpty ? "none" : o.joined(separator: ", ")
             default: break
             }
             fields[k]?.stringValue = v.isEmpty ? "—" : v

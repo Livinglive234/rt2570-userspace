@@ -53,11 +53,26 @@ On macOS the interface works for all traffic, but it is not the default route wh
 built-in Wi-Fi is up, and it does not appear in System Settings. Bind programs to it, e.g.
 `curl --interface feth100 …` or `ping -b feth100 …`.
 
-Live tuning while `rt2570d` runs:
+## Menu bar / tray app
+
+`cmake --build build` also builds `build/RT2570 Wi-Fi.app` on macOS: a menu bar app with
+`rt2570d` inside. It starts the driver (asking for an administrator password), lists
+networks, joins and disconnects, and shows signal, rate and IP. `windows/tray.c` is the
+same for the Windows notification area (Windows 2000 and later; the Windows driver itself
+is not written yet).
+
+Speed Options (off by default, experimental):
+
+- **Adjust Rate from Retries** picks the TX rate from the chip's retry counters, as
+  Ralink's driver does, instead of from signal strength alone.
+- **Short Preamble** for 2-11 Mb/s frames and ACKs, when the access point allows it.
+- **Hardware Encryption** lets the chip do CCMP.
+
+The app talks to `rt2570d` on 127.0.0.1:47570; you can too:
 
 ```sh
-echo 108 > /tmp/rt2570d.rate      # TX rate in 500 kb/s units (108 = 54 Mb/s); 0 = automatic
-echo 16  > /tmp/rt2570d.txpower   # TX power 0-31; -1 = EEPROM value
+printf 'RATE\t108\n' | nc 127.0.0.1 47570        # TX rate in 500 kb/s units; 0 = automatic
+printf 'OPT\tadaptive\t1\n' | nc 127.0.0.1 47570  # see src/daemon.c for all requests
 ```
 
 Other tools: `rt2570-join` (association/handshake/DHCP test), `tests/crypto_test.c`
