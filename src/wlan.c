@@ -394,7 +394,9 @@ int wlan_poll(wlan_link *l, uint8_t *eth, int *len, unsigned timeout_ms) {
         if (wlan_now_ms() - l->last_beacon_ms > 4000) { LOG("Beacons lost: reconnecting\n"); return -2; }
         rt_rx rx; int r = rt_recv(l->d, buf, &rx, 20);
         if (r < 0) return -1;
-        if (r == 0 || rx.crc_err || rx.len < 28) continue;
+        if (r == 0) continue;
+        if (rx.crc_err) { l->rx_crc++; continue; }
+        if (rx.len < 28) continue;
         const uint8_t *g = rx.data; int flen = rx.len - 4;
         if (memcmp(g + 10, l->bssid, 6)) continue;          /* only from our AP */
         if (g[0] == 0x80) { l->last_beacon_ms = wlan_now_ms(); l->rssi = rx.rssi_dbm; continue; }
@@ -408,7 +410,7 @@ int wlan_poll(wlan_link *l, uint8_t *eth, int *len, unsigned timeout_ms) {
         if (!group && memcmp(g + 4, l->d->mac, 6)) continue;
         if (!memcmp(g + 16, l->d->mac, 6)) continue;                  /* our own broadcast echoed back */
         uint16_t seq = (uint16_t)(g[22] | g[23] << 8);
-        if (!group && (g[1] & 0x08) && seq == l->last_rx_seq) continue; /* link-level duplicate */
+        if (!group && (g[1] & 0x08) && seq == l->last_rx_seq) { l->rx_dup++; continue; } /* link-level duplicate */
         if (!group) l->last_rx_seq = seq;
         int h = (g[0] & 0x80) ? 26 : 24, plen;
         const uint8_t *body;
@@ -416,9 +418,9 @@ int wlan_poll(wlan_link *l, uint8_t *eth, int *len, unsigned timeout_ms) {
             if (!l->keys) continue;
             if (group && ((g[h+3] >> 6) & 3) != l->gtkid) continue;
             uint64_t pn;
-            if (ccmp_decrypt(g, flen, group ? l->gtk : l->ptk + 32, pt, &plen, &pn)) continue;
+            if (ccmp_decrypt(g, flen, group ? l->gtk : l->ptk + 32, pt, &plen, &pn)) { l->rx_mic++; continue; }
             uint64_t *last = group ? &l->rx_pn_gc : &l->rx_pn_uc;
-            if (pn <= *last) continue;                               /* replay */
+            if (pn <= *last) { l->rx_replay++; continue; }            /* replay */
             *last = pn;
             body = pt;
         } else {

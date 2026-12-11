@@ -84,7 +84,7 @@ typedef struct {
     uint8_t eeprom[EEPROM_SIZE];
     uint16_t asic_rev; unsigned rf; int rssi_offset;
     int ant_tx, ant_rx;
-    int r17, large_rssi;          /* current RX tuning state */
+    int r17, large_rssi, r17_fixed;   /* r17_fixed: 0 = auto tuning, else forced value */          /* current RX tuning state */
     int txpower;                  /* -1 = EEPROM per-channel value, else 0..31 */
 } rt2570;
 
@@ -107,6 +107,7 @@ int  rt_rx_enable(rt2570 *d, int promisc);
  * false-CCA feedback). Call about once a second while connected. */
 void rt_tune_rx(rt2570 *d, int rssi_dbm);
 /* LED: 0 = off, 1 = link (solid, hardware blinks on activity). */
+unsigned long rt_rx_dropped(rt2570 *d);
 void rt_set_led(rt2570 *d, int link);
 /* Program BSSID, basic-rate bitmap (bit0=1M,1=2M,2=5.5M,3=11M,4..=OFDM 6..54) and
  * 802.11b/g timing; needed for the hardware to auto-ACK unicast frames. */

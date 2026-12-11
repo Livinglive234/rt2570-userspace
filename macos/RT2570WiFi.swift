@@ -94,7 +94,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let menu = NSMenu(); menu.delegate = self; item.menu = menu
         refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.refresh() }
+        // .common so it keeps firing while the menu is open (menu tracking blocks .default)
+        let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() }
+        RunLoop.main.add(t, forMode: .common); timer = t
     }
 
     // Poll the daemon off the main thread.
@@ -102,8 +104,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
         q.async {
             let s = Daemon.status()
             DispatchQueue.main.async {
+                let changed = (s == nil) != (self.status == nil) || s?["state"] != self.status?["state"]
+                    || s?["ssid"] != self.status?["ssid"] || s?["rate"] != self.status?["rate"] || s?["signal"] != self.status?["signal"]
                 self.status = s
                 self.updateIcon(); self.updateWindow()
+                if changed, self.menuOpen, let m = self.item.menu { self.rebuild(m) }
                 then?()
             }
         }
@@ -262,10 +267,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
         if let e = err, (e[NSAppleScript.errorNumber] as? Int) != -128 {
             alert("Could not start the driver", e[NSAppleScript.errorMessage] as? String ?? "\(e)")
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.refresh { self.rescan() } }
+        self.refresh(); DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.refresh { self.rescan() } }
     }
 
-    @objc func stopDriver() { q.async { _ = Daemon.request(["QUIT"]); DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.refresh() } } }
+    @objc func stopDriver() { q.async { _ = Daemon.request(["QUIT"]); DispatchQueue.main.async { self.status = nil; self.networks = []; self.updateIcon(); self.updateWindow() } } }
     @objc func quit() { NSApp.terminate(nil) }
 
     func alert(_ t: String, _ m: String) {

@@ -23,6 +23,7 @@ typedef struct {
     uint8_t eapol_ver, replay[8];
     uint64_t tx_pn, rx_pn_uc, rx_pn_gc;
     uint16_t last_rx_seq;
+    unsigned long rx_crc, rx_dup, rx_replay, rx_mic;   /* receive-loss counters */
 } wlan_link;
 
 typedef struct { char ssid[33]; uint8_t bssid[6]; int ch, rssi, rsn; } wlan_bss;

@@ -185,6 +185,9 @@ static void handle_client(int fd) {
         int p = atoi(arg1); if (p > 31 || p < -1) p = -1;
         pthread_mutex_lock(&mu); txpower_req = p; pthread_mutex_unlock(&mu);
         sendf(fd, "OK\nEND\n");
+    } else if (!strcmp(req, "R17") && arg1) {        /* receive gain: 0 = automatic */
+        D.r17_fixed = (int)strtol(arg1, NULL, 0) & 0x7f;
+        sendf(fd, "OK\nEND\n");
     } else if (!strcmp(req, "QUIT")) {
         sendf(fd, "OK\nEND\n"); running = 0;
     } else sendf(fd, "ERR\tunknown request\nEND\n");
@@ -344,7 +347,8 @@ int main(int argc, char **argv) {
 
         if (wlan_now_ms() - last_ctl > 1000) { last_ctl = wlan_now_ms(); apply_controls(); }
         if (link_up && wlan_now_ms() - last_stat > 10000) {
-            printf("[stats] signal %d dBm, rate %g Mb/s, R17 0x%02x, %lu frames in, %lu frames out\n", L.rssi, L.data_rate / 2.0, D.r17, rx_frames, tx_frames);
+            printf("[stats] signal %d dBm, rate %g Mb/s, R17 0x%02x, %lu frames in, %lu frames out; lost: %lu ring, %lu crc, %lu dup, %lu mic, %lu replay\n", L.rssi, L.data_rate / 2.0, D.r17, rx_frames, tx_frames,
+                   rt_rx_dropped(&D), L.rx_crc, L.rx_dup, L.rx_mic, L.rx_replay);
             last_stat = wlan_now_ms();
         }
     }

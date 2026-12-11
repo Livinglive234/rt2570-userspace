@@ -559,7 +559,8 @@ static int tune_byte(rt2570 *d, int i, int def) {
 }
 
 void rt_tune_rx(rt2570 *d, int dbm) {
-    if (getenv("RT2570_R17")) return;                    /* manual override for testing */
+    if (getenv("RT2570_R17")) return;
+    if (d->r17_fixed) { if (d->r17 != d->r17_fixed) { bbp_write(d, 17, (uint8_t)d->r17_fixed); d->r17 = d->r17_fixed; } return; }                    /* manual override for testing */
     int thresh = tune_byte(d, 0, 45);
     int large = dbm + thresh > 0;
     if (large != d->large_rssi) {
@@ -584,3 +585,5 @@ void rt_set_led(rt2570 *d, int link) {
     /* MAC_CSR20: bit1 LINK, bit0 ACTIVITY (hardware blinks on TX/RX), as Linux sets it */
     wr(d, 0x0428, link ? 0x0003 : 0x0000);
 }
+
+unsigned long rt_rx_dropped(rt2570 *d) { return d->as ? d->as->dropped : 0; }
