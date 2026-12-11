@@ -1,0 +1,13 @@
+build/
+*.o
+.DS_Store
+# local test artefacts: may contain network names, MAC addresses or key material
+*.pcap
+*.pcapng
+*.log
+vm/vmkey
+vm/vmkey.pub
+vm/known_hosts
+vm/linux-usbmon.txt
+vm/linux-writes.json
+vm/SHA256SUMS
