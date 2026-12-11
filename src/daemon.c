@@ -267,7 +267,7 @@ int main(int argc, char **argv) {
         want_up = 1;
     } else printf("No network configured: waiting for the menu bar app (control port %d)\n", CTL_PORT);
 
-    signal(SIGPIPE, SIG_IGN);
+    signal(SIGPIPE, SIG_IGN); signal(SIGHUP, SIG_IGN);
     int ls = control_listen();
     if (ls < 0) { fprintf(stderr, "control port %d busy: is another rt2570d running?\n", CTL_PORT); return 1; }
 
