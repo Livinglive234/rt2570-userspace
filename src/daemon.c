@@ -3,7 +3,7 @@
  *
  * With an SSID it asks for the passphrase and connects, as before. Without one it
  * reconnects to the last network it joined (if any) and otherwise waits for a client
- * (the menu bar / tray app, or nc) on the control port, 127.0.0.1:47570.
+ * (the menu bar app, or nc -U) on the control socket, /var/run/rt2570d.sock (Linux: /run).
  *
  * Control protocol: one request per connection, a line of tab-separated fields;
  * the reply is lines of tab-separated fields ending with "END".
@@ -32,7 +32,11 @@
  * On Linux, if the kernel's rt2500usb driver already runs the adapter, rt2570d leaves it
  * alone and answers STATUS/SCAN/CONNECT/DISCONNECT through NetworkManager (src/kernel.c);
  * RT2570_USERSPACE=1 makes it unbind the kernel driver and drive the chip itself.
- * The port only listens on loopback, so any local user can control the adapter. */
+ * Like the system's Wi-Fi, any local user may look, scan, join, disconnect and QUIT; the
+ * other requests need an administrator (see needs_admin). */
+#ifdef __linux__
+#define _GNU_SOURCE                  /* struct ucred */
+#endif
 #include "rt2570.h"
 #include "wlan.h"
 #include "ap.h"
@@ -56,10 +60,17 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <ifaddrs.h>
+#include <sys/un.h>
+#include <grp.h>
+#include <pwd.h>
 #include <net/if.h>
 
-#define CTL_PORT 47570
-#define CTL_PROTO 2      /* bump when requests are added; the app asks for a restart if older */
+#ifdef __APPLE__
+#define CTL_SOCK "/var/run/rt2570d.sock"
+#else
+#define CTL_SOCK "/run/rt2570d.sock"
+#endif
+#define CTL_PROTO 3      /* bump when requests are added; the app asks for a restart if older */
 #ifdef __APPLE__
 #define STATE_DIR "/Library/Application Support/rt2570d"
 #else
@@ -311,7 +322,49 @@ void sendf(int fd, const char *fmt, ...) {
 }
 
 
-static void handle_client(int fd) {
+/* ---------- who may do what: as with the system's own Wi-Fi ----------
+ * Anyone logged in may look, scan, join, disconnect and turn the adapter off. Changing
+ * how the adapter works (speed options, rate, power, gain) and everything about the
+ * access point (it shares this computer's connection) needs an administrator: root,
+ * or a member of "admin" (macOS) / "sudo" or "wheel" (Linux). */
+static int peer_uid(int fd, uid_t *uid) {
+#ifdef __linux__
+    struct ucred cr; socklen_t l = sizeof cr;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &l)) return -1;
+    *uid = cr.uid; return 0;
+#else
+    gid_t g; return getpeereid(fd, uid, &g);
+#endif
+}
+
+static int is_admin(uid_t uid) {
+    if (uid == 0) return 1;
+    struct passwd *pw = getpwuid(uid);
+    if (!pw) return 0;
+    static const char *groups[] = {"admin", "sudo", "wheel"};
+#ifdef __APPLE__
+    int gl[64];
+#else
+    gid_t gl[64];
+#endif
+    int n = 64;
+    if (getgrouplist(pw->pw_name, pw->pw_gid, gl, &n) < 0) n = 0;
+    for (unsigned k = 0; k < sizeof groups / sizeof *groups; k++) {
+        struct group *gr = getgrnam(groups[k]);
+        if (!gr) continue;
+        for (int i = 0; i < n; i++) if ((gid_t)gl[i] == gr->gr_gid) return 1;
+    }
+    return 0;
+}
+
+static int needs_admin(const char *req) {
+    static const char *admin_only[] = {"OPT", "RATE", "TXPOWER", "R17", "AP_START", "AP_STOP",
+                                       "AP_UPLINK", "KICK", "BLOCK", "LIMIT"};
+    for (unsigned i = 0; i < sizeof admin_only / sizeof *admin_only; i++) if (!strcmp(req, admin_only[i])) return 1;
+    return 0;
+}
+
+static void handle_client(int fd, int admin) {
     char req[256]; int n = 0;
     while (n < (int)sizeof req - 1) {
         ssize_t r = read(fd, req + n, 1);
@@ -323,10 +376,11 @@ static void handle_client(int fd) {
     char *arg1 = strchr(req, '\t'), *arg2 = NULL;
     if (arg1) { *arg1++ = 0; arg2 = strchr(arg1, '\t'); if (arg2) *arg2++ = 0; }
 
+    if (needs_admin(req) && !admin) { sendf(fd, "ERR\tan administrator is needed for this\nEND\n"); goto out; }
     if (!strcmp(req, "STATUS")) {
         char ip[64]; iface_ipv4(N.name, ip, sizeof ip);
         pthread_mutex_lock(&mu);
-        sendf(fd, "proto\t%d\nstate\t%s\nssid\t%s\nmode\t%s\n", CTL_PROTO, state, want_up ? L.ssid : "", ap_mode ? "ap" : "station");
+        sendf(fd, "proto\t%d\nadmin\t%d\nstate\t%s\nssid\t%s\nmode\t%s\n", CTL_PROTO, admin, state, want_up ? L.ssid : "", ap_mode ? "ap" : "station");
         if (ap_mode)
             sendf(fd, "ap_ssid\t%s\nap_channel\t%d\nap_secure\t%d\nap_clients\t%d\nuplink\t%s\n",
                   A.ssid, A.ch, A.rsn, ap_clients(&A), uplink);
@@ -471,19 +525,26 @@ static void *control(void *arg) {
         if (c < 0) { if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue; break; }
         struct timeval tv = {5, 0};
         setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-        handle_client(c);
+        uid_t uid;
+        handle_client(c, peer_uid(c, &uid) == 0 && is_admin(uid));
         close(c);
     }
     return NULL;
 }
 
+/* A Unix socket, so we know which user is asking (TCP can't tell). Anyone may connect;
+ * what they may do depends on who they are. */
 static int control_listen(void) {
-    int s = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+    struct sockaddr_un a; memset(&a, 0, sizeof a);
+    a.sun_family = AF_UNIX; snprintf(a.sun_path, sizeof a.sun_path, "%s", CTL_SOCK);
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
     if (s < 0) return -1;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    struct sockaddr_in a; memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET; a.sin_port = htons(CTL_PORT); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 8)) { close(s); return -1; }
+    if (connect(s, (struct sockaddr *)&a, sizeof a) == 0) { close(s); return -1; }   /* another rt2570d answers */
+    close(s);
+    unlink(CTL_SOCK);
+    s = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (s < 0) return -1;
+    if (bind(s, (struct sockaddr *)&a, sizeof a) || chmod(CTL_SOCK, 0666) || listen(s, 8)) { close(s); return -1; }
     struct timeval tv = {0, 250000};            /* accept() wakes up to see shutdown */
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     return s;
@@ -554,18 +615,18 @@ int main(int argc, char **argv) {
     } else if (load_network() == 0) {
         printf("Reconnecting to saved network \"%s\"\n", L.ssid);
         want_up = 1;
-    } else printf("No network configured: waiting for the menu bar app (control port %d)\n", CTL_PORT);
+    } else printf("No network configured: waiting for the menu bar app (%s)\n", CTL_SOCK);
 
     signal(SIGPIPE, SIG_IGN); signal(SIGHUP, SIG_IGN);
     int ls = control_listen();
-    if (ls < 0) { fprintf(stderr, "control port %d busy: is another rt2570d running?\n", CTL_PORT); return 1; }
+    if (ls < 0) { fprintf(stderr, "%s busy: is another rt2570d running?\n", CTL_SOCK); return 1; }
 
     char kif[32];
     if (!getenv("RT2570_USERSPACE") && kernel_iface(kif, sizeof kif) == 0) {
         /* Linux already drives the adapter: be a front end for it instead of taking it over */
         signal(SIGINT, on_signal); signal(SIGTERM, on_signal);
         kernel_mode_run(ls, kif, &running);
-        close(ls);
+        close(ls); unlink(CTL_SOCK);
         return 0;
     }
 
@@ -704,7 +765,7 @@ int main(int argc, char **argv) {
     running = 0;
     pthread_join(th, NULL);       /* reader wakes within 250 ms */
     pthread_join(ct, NULL);       /* accept wakes within 250 ms */
-    close(ls);
+    close(ls); unlink(CTL_SOCK);
     if (ap_mode) { ap_stop(&A); netif_share_stop(&N); ap_mode = 0; }
     go_down(1);
     netif_close(&N);

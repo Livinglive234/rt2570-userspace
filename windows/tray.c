@@ -1,6 +1,8 @@
 /* RT2570 Wi-Fi — Windows notification-area (tray) app for rt2570d.
  * Plain Win32 + Winsock, no resources or common controls, so it runs on Windows 2000
- * and later. Talks to the daemon on 127.0.0.1:47570 (protocol in src/daemon.c).
+ * and later. Talks to the daemon on 127.0.0.1:47570 (protocol in src/daemon.c). The macOS and
+ * Linux daemon now uses a Unix socket instead; the Windows port will need TCP (or a named pipe)
+ * with its own administrator check.
  * Build (MinGW): see CMakeLists.txt, or
  *   i686-w64-mingw32-gcc -O2 -municode -mwindows -o rt2570tray.exe tray.c -lws2_32
  */

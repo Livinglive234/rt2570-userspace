@@ -3,7 +3,7 @@
 // the bundled daemon with an administrator prompt.
 import AppKit
 
-let controlPort: UInt16 = 47570
+let controlSocket = "/var/run/rt2570d.sock"
 
 // MARK: - Control client
 
@@ -17,12 +17,12 @@ struct Client: Equatable {
     }
 }
 /// The newest control protocol this app knows (daemon.c CTL_PROTO).
-let appProto = 2
+let appProto = 3
 
 enum Daemon {
     /// One request, one reply (lines of tab-separated fields, without the final END). nil = daemon not reachable.
     static func request(_ fields: [String], timeout: Int = 5) -> [[String]]? {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         if fd < 0 { return nil }
         defer { close(fd) }
         var tv = timeval(tv_sec: timeout, tv_usec: 0)
@@ -30,13 +30,15 @@ enum Daemon {
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         var one: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = controlPort.bigEndian
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let path = Array(controlSocket.utf8CString)
+        withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+            for (i, c) in path.prefix(buf.count - 1).enumerated() { buf[i] = UInt8(bitPattern: c) }
+        }
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
         let ok = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
         }
         if ok != 0 { return nil }
         var line = Array((fields.joined(separator: "\t") + "\n").utf8)
@@ -263,6 +265,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
     var ifaces: [(name: String, ip: String)] = []
     var portNames: [String: String] = [:]   // en0 -> "Wi-Fi", from networksetup
     var apMode: Bool { status?["mode"] == "ap" }
+    /// Like the system Wi-Fi menu: settings and the access point need an administrator.
+    var isAdmin: Bool { status?["admin"] == "1" }
+    func adminOnly(_ i: NSMenuItem) {
+        guard !isAdmin else { return }
+        i.menu?.autoenablesItems = false        // otherwise AppKit re-enables items that have an action
+        i.isEnabled = false; i.toolTip = "Needs an administrator account"
+    }
     var scanning = false
     var window: NSWindow?
     var fields: [String: NSTextField] = [:]
@@ -350,7 +359,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
     /// current-network row in place: rebuilding under the pointer makes the menu flicker.
     func menuKey() -> String {
         guard let st = status else { return "off" }
-        let keys = ["proto", "state", "ssid", "secure", "rate_mode", "opt_adaptive", "opt_shortpre", "opt_hwcrypt", "error", "mode", "ap_ssid"]
+        let keys = ["proto", "admin", "state", "ssid", "secure", "rate_mode", "opt_adaptive", "opt_shortpre", "opt_hwcrypt", "error", "mode", "ap_ssid"]
         var k = keys.map { st[$0] ?? "" }.joined(separator: "|")
         k += "|" + clients.map { "\($0.mac),\($0.ip),\($0.joined),\($0.limitKbps),\(bars($0.signal))" }.joined(separator: ";")
         k += "|" + blocked.joined(separator: ",") + "|" + ifaces.map { $0.name }.joined(separator: ",")
@@ -380,6 +389,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
         currentRow = nil
         m.removeAllItems()
         m.minimumWidth = menuWidth
+        m.autoenablesItems = true
         m.addItem(viewItem(HeaderRow(title: "USB Wi-Fi", on: status != nil, width: menuWidth) { [weak self] on in
             if on { self?.startDriver() } else { self?.stopDriver() }
         }))
@@ -423,6 +433,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
                     sm.addItem(li)
                 }
                 i.submenu = sm
+                if !isAdmin { for x in sm.items where x.action != nil { adminOnly(x) } }
                 if limit > 0 { i.toolTip = "Limited to \(limit) kb/s" }
                 m.addItem(i)
             }
@@ -446,8 +457,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
                 um.addItem(note("\(portName(choice)) is not connected: sharing \(cur.isEmpty ? "nothing" : portName(cur))"))
             }
             let ui = NSMenuItem(title: "Share Internet From", action: nil, keyEquivalent: ""); ui.submenu = um; m.addItem(ui)
+            adminOnly(ui)
             m.addItem(.separator())
-            add(m, "Stop Access Point", #selector(stopAP))
+            add(m, "Stop Access Point", #selector(stopAP)); adminOnly(m.items.last!)
             m.addItem(.separator())
             add(m, "USB Wi-Fi Details…", #selector(showWindow))
             add(m, "Quit USB Wi-Fi", #selector(quit), key: "q")
@@ -473,7 +485,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
         if state != "idle" {
             m.addItem(viewItem(StayOpenRow(title: "Disconnect from \(currentSSID)", width: menuWidth) { [weak self] in self?.disconnect() }))
         }
-        add(m, "Create Access Point…", #selector(createAP))
+        add(m, "Create Access Point…", #selector(createAP)); adminOnly(m.items.last!)
         let rm = NSMenu()
         let cur = st["rate_mode"] == "manual" ? Int(st["rate"] ?? "") ?? 0 : 0
         for r in rates {
@@ -483,6 +495,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
             if r == 0 { rm.addItem(.separator()) }
         }
         let ri = NSMenuItem(title: "Data Rate", action: nil, keyEquivalent: ""); ri.submenu = rm; m.addItem(ri)
+        adminOnly(ri)
         let om = NSMenu()
         for (key, title) in [("adaptive", "Adjust Rate from Retries"), ("shortpre", "Short Preamble"), ("hwcrypt", "Hardware Encryption")] {
             let i = NSMenuItem(title: title, action: #selector(toggleOption(_:)), keyEquivalent: "")
@@ -492,6 +505,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
         om.addItem(.separator())
         om.addItem(note("Short Preamble and Hardware Encryption reconnect."))
         let oi = NSMenuItem(title: "Speed Options", action: nil, keyEquivalent: ""); oi.submenu = om; m.addItem(oi)
+        adminOnly(oi)
         m.addItem(.separator())
         add(m, "USB Wi-Fi Details…", #selector(showWindow))
         add(m, "Quit USB Wi-Fi", #selector(quit), key: "q")

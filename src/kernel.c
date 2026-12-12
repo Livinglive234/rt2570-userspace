@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
+#include <pthread.h>
 
 void sendf(int fd, const char *fmt, ...);
 
@@ -96,6 +97,27 @@ static int split_fields(char *line, char **f, int max) {
     return n;
 }
 
+/* Connecting takes NetworkManager up to a minute or more: do it on a thread so the
+ * control port keeps answering, and report the outcome through STATUS. */
+static char k_ifn[32], k_error[128];
+static pthread_mutex_t k_mu = PTHREAD_MUTEX_INITIALIZER;
+static int k_connecting;
+typedef struct { char ssid[33]; char pass[64]; } conn_req;
+
+static void *connect_thread(void *arg) {
+    conn_req *c = arg; char out[1024];
+    char *with[] = {"nmcli", "--ask", "dev", "wifi", "connect", c->ssid, "ifname", k_ifn, NULL};
+    char *open_[] = {"nmcli", "dev", "wifi", "connect", c->ssid, "ifname", k_ifn, NULL};
+    int secure = c->pass[0] != 0;
+    int r = run_in(secure ? with : open_, secure ? c->pass : NULL, out, sizeof out);
+    pthread_mutex_lock(&k_mu);
+    snprintf(k_error, sizeof k_error, "%s", r ? "could not connect: check the password" : "");
+    k_connecting = 0;
+    pthread_mutex_unlock(&k_mu);
+    memset(c, 0, sizeof *c); free(c); memset(out, 0, sizeof out);
+    return NULL;
+}
+
 static int pct_to_dbm(int pct) { return pct / 2 - 100; }
 
 static void status(int fd, const char *ifn) {
@@ -113,7 +135,11 @@ static void status(int fd, const char *ifn) {
     if (connected && run(a2, out, sizeof out) == 0)
         for (char *l = strtok(out, "\n"); l; l = strtok(NULL, "\n"))
             if (l[0] == '*' && split_fields(l, f, 8) >= 4) { signal = pct_to_dbm(atoi(f[1])); ch = atoi(f[2]); snprintf(ssid, sizeof ssid, "%s", f[3]); break; }
-    sendf(fd, "state\t%s\nssid\t%s\nmode\tkernel\niface\t%s\nip\t%s\n", connected ? "connected" : "idle", connected ? ssid : "", ifn, ip);
+    pthread_mutex_lock(&k_mu);
+    int busy = k_connecting; char err[128]; snprintf(err, sizeof err, "%s", k_error);
+    pthread_mutex_unlock(&k_mu);
+    sendf(fd, "proto\t3\nadmin\t0\nstate\t%s\nssid\t%s\nmode\tkernel\niface\t%s\nip\t%s\nerror\t%s\n",
+          connected ? "connected" : busy ? "connecting" : "idle", connected || busy ? ssid : "", ifn, ip, err);
     if (connected) sendf(fd, "signal\t%d\nchannel\t%d\n", signal, ch);
     sendf(fd, "END\n");
 }
@@ -129,7 +155,8 @@ static void scan(int fd, const char *ifn) {
 }
 
 void kernel_mode_run(int ls, const char *ifn, volatile int *running) {
-    printf("The kernel rt2500usb driver runs the adapter (%s): serving the control port through NetworkManager\n", ifn);
+    snprintf(k_ifn, sizeof k_ifn, "%s", ifn);
+    printf("The kernel rt2500usb driver runs the adapter (%s): serving the control socket through NetworkManager\n", ifn);
     while (*running) {
         int c = accept(ls, NULL, NULL);
         if (c < 0) { if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue; break; }
@@ -144,14 +171,16 @@ void kernel_mode_run(int ls, const char *ifn, volatile int *running) {
         char out[1024];
         if (!strcmp(req, "STATUS")) status(c, ifn);
         else if (!strcmp(req, "SCAN")) scan(c, ifn);
-        else if (!strcmp(req, "CONNECT") && a1 && *a1) {
-            /* --ask makes nmcli read the password from stdin instead of argv */
-            char *with[] = {"nmcli", "--ask", "dev", "wifi", "connect", a1, "ifname", (char *)ifn, NULL};
-            char *open_[] = {"nmcli", "dev", "wifi", "connect", a1, "ifname", (char *)ifn, NULL};
-            int secure = a2 && *a2;
-            int r = run_in(secure ? with : open_, secure ? a2 : NULL, out, sizeof out);
-            memset(out, 0, sizeof out);
-            if (r) sendf(c, "ERR\tNetworkManager could not connect\nEND\n"); else sendf(c, "OK\nEND\n");
+        else if (!strcmp(req, "CONNECT") && a1 && *a1 && strlen(a1) <= 32 && (!a2 || strlen(a2) <= 63)) {
+            conn_req *cr = calloc(1, sizeof *cr);
+            pthread_t t;
+            if (cr) {
+                snprintf(cr->ssid, sizeof cr->ssid, "%s", a1); snprintf(cr->pass, sizeof cr->pass, "%s", a2 ? a2 : "");
+                pthread_mutex_lock(&k_mu); k_connecting = 1; k_error[0] = 0; pthread_mutex_unlock(&k_mu);
+                if (pthread_create(&t, NULL, connect_thread, cr) == 0) pthread_detach(t);
+                else { pthread_mutex_lock(&k_mu); k_connecting = 0; pthread_mutex_unlock(&k_mu); memset(cr, 0, sizeof *cr); free(cr); cr = NULL; }
+            }
+            if (cr) sendf(c, "OK\nEND\n"); else sendf(c, "ERR\tout of memory\nEND\n");
         } else if (!strcmp(req, "DISCONNECT")) {
             char *a[] = {"nmcli", "dev", "disconnect", (char *)ifn, NULL};
             run(a, out, sizeof out);

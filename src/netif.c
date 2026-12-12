@@ -167,6 +167,9 @@ int netif_open(netif *n, const uint8_t mac[6]) {
     if (ioctl(n->fd, TUNSETIFF, &ifr) < 0) { perror("netif: TUNSETIFF"); return -1; }
     strncpy(n->name, ifr.ifr_name, sizeof n->name - 1);
     char cmd[160];
+    /* udev gives new TAP devices a random MAC moments after creation; let it finish
+     * first, or it overwrites ours */
+    system("udevadm settle -t 3 2>/dev/null");
     snprintf(cmd, sizeof cmd, "ip link set %s address %02x:%02x:%02x:%02x:%02x:%02x mtu 1500 up",
              n->name, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     return system(cmd) ? -1 : 0;

@@ -15,7 +15,7 @@ interface.
 | Platform | State |
 |---|---|
 | macOS | Working: station mode, WPA2, speed options, access point with sharing (access point not yet tested on hardware), menu bar app |
-| Linux | **Incomplete.** Compiles in theory, never built or run on Linux. If the kernel's `rt2500usb` driver has the adapter (it normally loads for `13b1:000d`), `rt2570d` leaves it alone and acts as a front end to NetworkManager for status, scan, connect and disconnect; with `RT2570_USERSPACE=1`, or without the kernel driver, it drives the chip itself through a TAP interface. No GUI yet. |
+| Linux | **Incomplete.** Builds and runs (tested on Debian 13, arm64, in a VM). The kernel's `rt2500usb` driver normally loads for `13b1:000d`; then `rt2570d` leaves the adapter to it and is a front end to NetworkManager (status, scan, connect, disconnect: tested, including a failed join). With `RT2570_USERSPACE=1`, or without the kernel driver, it drives the chip itself through a TAP interface: scanning and access point beacons tested; joining a WPA2 network and access point clients not yet. No GUI yet. |
 | Windows | **Incomplete.** Only the tray app (`windows/tray.c`, uncompiled). The driver itself isn't ported: it needs a libusb-win32 backend for Windows 2000, threading without condition variables, and TAP-Windows. |
 
 | Feature | macOS | Linux | Windows |
@@ -103,15 +103,19 @@ route gets the clients' traffic through pf `route-to` (Linux: a routing table fo
 
 The access point is remembered and comes back when the driver starts.
 
-The app talks to `rt2570d` on 127.0.0.1:47570; you can too:
+The app talks to `rt2570d` over a Unix socket, `/var/run/rt2570d.sock` (Linux:
+`/run/rt2570d.sock`); you can too. As with the system's Wi-Fi, any logged-in user may
+look, scan, join, disconnect and turn the adapter off; speed settings and everything about
+the access point need an administrator (root, or a member of `admin` on macOS, `sudo` or
+`wheel` on Linux), and the app greys those items out for other users.
 
 ```sh
-printf 'RATE\t108\n' | nc 127.0.0.1 47570        # TX rate in 500 kb/s units; 0 = automatic
-printf 'OPT\tadaptive\t1\n' | nc 127.0.0.1 47570  # see src/daemon.c for all requests
-printf 'AP_START\tMyNet\tpassword\t6\n' | nc 127.0.0.1 47570
-printf 'CLIENTS\n' | nc 127.0.0.1 47570
-printf 'LIMIT\taa:bb:cc:dd:ee:ff\t1000\n' | nc 127.0.0.1 47570   # kb/s, 0 = none
-printf 'AP_UPLINK\ten7\n' | nc 127.0.0.1 47570                  # empty = automatic
+printf 'RATE\t108\n' | nc -U /var/run/rt2570d.sock        # TX rate in 500 kb/s units; 0 = automatic
+printf 'OPT\tadaptive\t1\n' | nc -U /var/run/rt2570d.sock  # see src/daemon.c for all requests
+printf 'AP_START\tMyNet\tpassword\t6\n' | nc -U /var/run/rt2570d.sock
+printf 'CLIENTS\n' | nc -U /var/run/rt2570d.sock
+printf 'LIMIT\taa:bb:cc:dd:ee:ff\t1000\n' | nc -U /var/run/rt2570d.sock   # kb/s, 0 = none
+printf 'AP_UPLINK\ten7\n' | nc -U /var/run/rt2570d.sock                  # empty = automatic
 ```
 
 Other tools: `rt2570-join` (association/handshake/DHCP test), `tests/crypto_test.c`
@@ -128,9 +132,8 @@ Other tools: `rt2570-join` (association/handshake/DHCP test), `tests/crypto_test
   log is readable by root only. Passwords never appear in the log or on a command line
   (on Linux they go to NetworkManager over stdin). `RT2570_PSK` is removed from the
   environment once read.
-- The control port only listens on 127.0.0.1, and nothing it returns contains a password
-  or key. Any program on this Mac can send it requests, though (connect, start an
-  access point): it is not a security boundary between local users.
+- The control socket returns no passwords or keys. It knows which user is asking, so
+  only administrators can change settings or run the access point (see above).
 
 ## Notes on the chip
 
