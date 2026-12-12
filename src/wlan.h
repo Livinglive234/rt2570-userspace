@@ -45,3 +45,7 @@ int  wlan_send_eth(wlan_link *l, const uint8_t *eth, int len);
 /* Service the radio for up to timeout_ms. Returns 1 with an Ethernet frame in eth/len,
  * 0 if nothing for the host, -1 on USB error, -2 if the link was lost (reconnect). */
 int  wlan_poll(wlan_link *l, uint8_t *eth, int *len, unsigned timeout_ms);
+
+/* Decrypt a CCMP-protected 802.11 frame g (len without FCS) with a 16-byte TK.
+ * pt gets the plaintext body; *pn the packet number. 0 = MIC verified. */
+int  wlan_ccmp_decrypt(const uint8_t *g, int len, const uint8_t key[16], uint8_t *pt, int *ptlen, uint64_t *pn);

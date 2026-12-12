@@ -296,6 +296,16 @@ int rt_config_bss(rt2570 *d, const uint8_t b[6], uint16_t basic, int short_slot)
     return 0;
 }
 
+int rt_config_ap(rt2570 *d, int ap, int short_slot) {
+    uint16_t r = rd(d, TXRX_CSR2);
+    if (!ap) return wr(d, TXRX_CSR2, r | 0x0020);
+    rt_config_bss(d, d->mac, 0x000f, short_slot);      /* BSSID = us; 1/2/5.5/11 basic */
+    wr(d, TXRX_CSR19, rd(d, TXRX_CSR19) & ~0x001f);    /* no TSF sync, no hardware beacons */
+    r |= 0x0010;                                       /* still drop unicast not for us */
+    r &= ~(0x0020 | 0x0200 | 0x0400);                  /* accept ToDS (frames from clients), mcast, bcast */
+    return wr(d, TXRX_CSR2, r);
+}
+
 static int rx_dequeue(rt2570 *d, uint8_t *buf, int *got, unsigned timeout_ms);
 int rt_recv(rt2570 *d, uint8_t *buf, rt_rx *out, unsigned timeout_ms) {
     int got = 0;

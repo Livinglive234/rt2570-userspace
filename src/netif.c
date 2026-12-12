@@ -78,6 +78,60 @@ void netif_dhcp(netif *n) {
     sh(cmd);
 }
 
+/* ---- access point: host side ----
+ * feth100 gets 192.168.230.1/24 (no router, so it never becomes the default route),
+ * IP forwarding goes on, and pf NATs 192.168.230.0/24 out of the default-route
+ * interface, in a com.apple anchor that the stock pf.conf already evaluates. */
+static char pf_token[32]; static int fwd_was = -1;
+
+static void uplink_name(char *out, int n) {
+    out[0] = 0;
+    FILE *p = popen("route -n get default 2>/dev/null | awk '/interface:/{print $2}'", "r");
+    if (p) { if (fgets(out, n, p)) out[strcspn(out, "\n")] = 0; pclose(p); }
+}
+
+int netif_share_start(netif *n, char *uplink, int ulen) {
+    char cmd[256];
+    snprintf(cmd, sizeof cmd, "ipconfig set %s MANUAL 192.168.230.1 255.255.255.0", n->name);
+    if (sh(cmd)) return -1;
+    sleep(1);                                          /* let configd drop the old DHCP default route */
+    uplink_name(uplink, ulen);
+    if (!strcmp(uplink, n->name)) uplink[0] = 0;
+    FILE *p = popen("sysctl -n net.inet.ip.forwarding", "r");
+    if (p) { char v[8] = ""; if (fgets(v, sizeof v, p) && fwd_was < 0) fwd_was = atoi(v); pclose(p); }
+    sh("sysctl -qw net.inet.ip.forwarding=1 >/dev/null");
+    return netif_share_uplink(n, uplink);
+}
+
+int netif_share_uplink(netif *n, const char *uplink) {
+    (void)n;
+    char cmd[300];
+    if (!uplink[0]) { system("pfctl -a com.apple/250.rt2570 -F all 2>/dev/null"); return 0; }
+    snprintf(cmd, sizeof cmd, "echo 'nat on %s inet from 192.168.230.0/24 to any -> (%s)' | "
+             "pfctl -a com.apple/250.rt2570 -f - 2>/dev/null", uplink, uplink);
+    if (sh(cmd)) return -1;
+    if (!pf_token[0]) {                                /* enable pf with a reference we release later */
+        FILE *p = popen("pfctl -E 2>&1 | awk '/Token/{print $NF}'", "r");
+        if (p) { if (fgets(pf_token, sizeof pf_token, p)) pf_token[strcspn(pf_token, "\n")] = 0; pclose(p); }
+    }
+    return 0;
+}
+
+void netif_current_uplink(netif *n, char *out, int len) {
+    uplink_name(out, len);
+    if (!strcmp(out, n->name)) out[0] = 0;
+}
+
+void netif_share_stop(netif *n) {
+    char cmd[160];
+    system("pfctl -a com.apple/250.rt2570 -F all 2>/dev/null");
+    if (pf_token[0]) { snprintf(cmd, sizeof cmd, "pfctl -X %s 2>/dev/null", pf_token); system(cmd); pf_token[0] = 0; }
+    if (fwd_was == 0) system("sysctl -qw net.inet.ip.forwarding=0 >/dev/null");
+    fwd_was = -1;
+    snprintf(cmd, sizeof cmd, "ipconfig set %s NONE", n->name);
+    system(cmd);
+}
+
 void netif_close(netif *n) {
     char cmd[128];
     if (n->fd >= 0) close(n->fd);
@@ -123,6 +177,34 @@ void netif_dhcp(netif *n) {
              "echo 'start a DHCP client on %s'", n->name, n->name, n->name);
     system(cmd);
 }
+static char lin_uplink[32];
+void netif_current_uplink(netif *n, char *out, int len) {
+    out[0] = 0;
+    FILE *p = popen("ip route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i==\"dev\"){print $(i+1); exit}}'", "r");
+    if (p) { if (fgets(out, len, p)) out[strcspn(out, "\n")] = 0; pclose(p); }
+    if (!strcmp(out, n->name)) out[0] = 0;
+}
+int netif_share_uplink(netif *n, const char *uplink) {
+    (void)n; char cmd[256];
+    if (lin_uplink[0]) { snprintf(cmd, sizeof cmd, "iptables -t nat -D POSTROUTING -s 192.168.230.0/24 -o %s -j MASQUERADE 2>/dev/null", lin_uplink); system(cmd); }
+    snprintf(lin_uplink, sizeof lin_uplink, "%s", uplink);
+    if (!uplink[0]) return 0;
+    snprintf(cmd, sizeof cmd, "iptables -t nat -A POSTROUTING -s 192.168.230.0/24 -o %s -j MASQUERADE", uplink);
+    return system(cmd) ? -1 : 0;
+}
+int netif_share_start(netif *n, char *uplink, int ulen) {
+    char cmd[200];
+    snprintf(cmd, sizeof cmd, "ip addr flush dev %s && ip addr add 192.168.230.1/24 dev %s", n->name, n->name);
+    if (system(cmd)) return -1;
+    system("sysctl -qw net.ipv4.ip_forward=1");
+    netif_current_uplink(n, uplink, ulen);
+    return netif_share_uplink(n, uplink);
+}
+void netif_share_stop(netif *n) {
+    char cmd[128];
+    netif_share_uplink(n, "");
+    snprintf(cmd, sizeof cmd, "ip addr flush dev %s", n->name); system(cmd);
+}
 void netif_close(netif *n) { if (n->fd >= 0) close(n->fd); }
 
 #else
@@ -132,4 +214,8 @@ int netif_read(netif *n, uint8_t *buf, int max) { (void)n; (void)buf; (void)max;
 int netif_write(netif *n, const uint8_t *buf, int len) { (void)n; (void)buf; (void)len; return -1; }
 void netif_dhcp(netif *n) { (void)n; }
 void netif_close(netif *n) { (void)n; }
+int netif_share_start(netif *n, char *u, int l) { (void)n; (void)l; u[0] = 0; return -1; }
+int netif_share_uplink(netif *n, const char *u) { (void)n; (void)u; return -1; }
+void netif_current_uplink(netif *n, char *u, int l) { (void)n; (void)l; u[0] = 0; }
+void netif_share_stop(netif *n) { (void)n; }
 #endif

@@ -68,11 +68,30 @@ Speed Options (off by default, experimental):
 - **Short Preamble** for 2-11 Mb/s frames and ACKs, when the access point allows it.
 - **Hardware Encryption** lets the chip do CCMP.
 
+### Access point
+
+**Create Access Point…** turns the adapter into a Wi-Fi network (WPA2 or open,
+channel 1-13, up to 8 devices) that shares the Mac's other internet connection:
+
+- Beacons, probe/auth/association and the WPA2 4-way handshake are done by `rt2570d`
+  (`src/ap.c`), with CCMP in software. Dozing clients get their frames buffered and
+  flagged in the beacon.
+- A small DHCP server inside the driver (`src/dhcpd.c`) hands out 192.168.230.10-59,
+  with the Mac (192.168.230.1) as gateway and the Mac's DNS servers.
+- The Mac side: `feth100` gets 192.168.230.1, IP forwarding goes on, and pf NATs the
+  clients out of whatever interface has the default route (re-checked every 5 seconds).
+  Stopping the access point undoes all three. Linux uses `ip_forward` and iptables
+  MASQUERADE.
+
+The access point is remembered and comes back when the driver starts.
+
 The app talks to `rt2570d` on 127.0.0.1:47570; you can too:
 
 ```sh
 printf 'RATE\t108\n' | nc 127.0.0.1 47570        # TX rate in 500 kb/s units; 0 = automatic
 printf 'OPT\tadaptive\t1\n' | nc 127.0.0.1 47570  # see src/daemon.c for all requests
+printf 'AP_START\tMyNet\tpassword\t6\n' | nc 127.0.0.1 47570
+printf 'CLIENTS\n' | nc 127.0.0.1 47570
 ```
 
 Other tools: `rt2570-join` (association/handshake/DHCP test), `tests/crypto_test.c`
@@ -95,8 +114,10 @@ Things that differ from Linux `rt2500usb` and matter:
 ```
 src/rt2570.[ch]   hardware: USB, registers, BBP/RF, init, channels, TX/RX descriptors, async I/O
 src/wlan.[ch]     802.11 station: scan, auth/assoc, WPA2 handshakes, CCMP data path
-src/crypto.[ch]   SHA-1, HMAC, PBKDF2, 802.11 PRF, AES-128, key unwrap, CCM
-src/netif.[ch]    OS interface: macOS feth+BPF, Linux TAP
+src/ap.[ch]       802.11 access point: beacons, clients, WPA2 authenticator, power save
+src/dhcpd.[ch]    DHCP server for access point clients
+src/crypto.[ch]   SHA-1, HMAC, PBKDF2, 802.11 PRF, AES-128, key wrap/unwrap, CCM
+src/netif.[ch]    OS interface: macOS feth+BPF, Linux TAP; NAT for access point mode
 src/daemon.c      rt2570d
 src/scan.c, src/join.c, src/main.c   test tools
 vm/               scripts for capturing the Linux driver's USB traffic in a VM

@@ -18,10 +18,16 @@
  *   OPT<TAB>name<TAB>0|1       -> OK  (adaptive: rate from TX retries; shortpre: short
  *                                 preamble; hwcrypt: chip does CCMP). Saved; shortpre and
  *                                 hwcrypt reconnect to take effect.
+ *   AP_START<TAB>ssid<TAB>pass<TAB>ch -> OK  (become an access point; empty pass = open;
+ *                                 clients get 192.168.230.x and share the host's internet)
+ *   AP_STOP                    -> OK  (back to station mode)
+ *   CLIENTS                    -> client<TAB>mac<TAB>signal<TAB>ip lines
  *   QUIT                       -> OK, then the daemon disconnects and exits
  * The port only listens on loopback, so any local user can control the adapter. */
 #include "rt2570.h"
 #include "wlan.h"
+#include "ap.h"
+#include "dhcpd.h"
 #include "netif.h"
 #include "crypto.h"
 #include "passphrase.h"
@@ -47,6 +53,7 @@
 #endif
 #define SAVED_NET STATE_DIR "/network"
 #define SAVED_OPT STATE_DIR "/options"
+#define SAVED_AP  STATE_DIR "/ap"
 
 static volatile int running = 1, link_up = 0;
 static wlan_link L; static netif N; static rt2570 D;
@@ -61,7 +68,12 @@ static int rate_override, txpower_req = -1, fixed_rate;
 static wlan_bss nets[64]; static int nnets;
 static char state[16] = "idle", last_error[128];
 static int opt_adaptive, opt_shortpre, opt_hwcrypt, req_reconnect;
-static int tx_retry_pct = -1;                 /* last second's retried+failed share of TX */
+static int tx_retry_pct = -1;
+/* access point mode */
+static ap_t A; static dhcpd DH;
+static volatile int ap_mode;                  /* AP running (owns the radio) */
+static int req_ap_start, req_ap_stop;
+static char ap_ssid[33], uplink[32]; static uint8_t ap_pmk[32]; static int ap_rsn, ap_ch = 6;                 /* last second's retried+failed share of TX */
 
 static void save_options(void) {
     mkdir(STATE_DIR, 0700);
@@ -140,7 +152,8 @@ static void *host_to_air(void *arg) {
         int n = netif_read(&N, f, sizeof f);
         if (n < 0) break;
         if (n == 0) continue;
-        if (link_up && wlan_send_eth(&L, f, n) == 0) tx_frames++;
+        if (ap_mode) { if (ap_send_eth(&A, f, n) == 0) tx_frames++; }
+        else if (link_up && wlan_send_eth(&L, f, n) == 0) tx_frames++;
     }
     return NULL;
 }
@@ -170,6 +183,34 @@ static int load_network(void) {
     }
     fclose(f);
     return ok && L.ssid[0] ? 0 : -1;
+}
+
+static void save_ap(void) {
+    mkdir(STATE_DIR, 0700);
+    FILE *f = fopen(SAVED_AP ".tmp", "wb");
+    if (!f) return;
+    chmod(SAVED_AP ".tmp", 0600);
+    fprintf(f, "%s\n%d\n", ap_ssid, ap_ch);
+    if (ap_rsn) for (int i = 0; i < 32; i++) fprintf(f, "%02x", ap_pmk[i]);
+    fprintf(f, "\n"); fclose(f);
+    rename(SAVED_AP ".tmp", SAVED_AP);
+}
+static int load_ap(void) {
+    FILE *f = fopen(SAVED_AP, "rb"); char line[128];
+    if (!f) return -1;
+    int ok = fgets(line, sizeof line, f) != NULL;
+    if (ok) {
+        line[strcspn(line, "\n")] = 0; snprintf(ap_ssid, sizeof ap_ssid, "%s", line);
+        if (fgets(line, sizeof line, f)) ap_ch = atoi(line);
+        if (ap_ch < 1 || ap_ch > 13) ap_ch = 6;
+        ap_rsn = 0;
+        if (fgets(line, sizeof line, f) && strlen(line) >= 64) {
+            for (int i = 0; i < 32; i++) { unsigned v; sscanf(line + 2 * i, "%2x", &v); ap_pmk[i] = (uint8_t)v; }
+            ap_rsn = 1;
+        }
+    }
+    fclose(f);
+    return ok && ap_ssid[0] ? 0 : -1;
 }
 
 /* ---------- control server ---------- */
@@ -204,7 +245,10 @@ static void handle_client(int fd) {
     if (!strcmp(req, "STATUS")) {
         char ip[64]; if_ip(ip, sizeof ip);
         pthread_mutex_lock(&mu);
-        sendf(fd, "state\t%s\nssid\t%s\n", state, want_up ? L.ssid : "");
+        sendf(fd, "state\t%s\nssid\t%s\nmode\t%s\n", state, want_up ? L.ssid : "", ap_mode ? "ap" : "station");
+        if (ap_mode)
+            sendf(fd, "ap_ssid\t%s\nap_channel\t%d\nap_secure\t%d\nap_clients\t%d\nuplink\t%s\n",
+                  A.ssid, A.ch, A.rsn, ap_clients(&A), uplink);
         if (link_up)
             sendf(fd, "signal\t%d\nchannel\t%d\nrate\t%d\nrate_mode\t%s\nbssid\t%02x:%02x:%02x:%02x:%02x:%02x\nsecure\t%d\n",
                   L.rssi, L.ch, L.data_rate, rate_override ? "manual" : "auto",
@@ -218,9 +262,9 @@ static void handle_client(int fd) {
     } else if (!strcmp(req, "SCAN")) {
         pthread_mutex_lock(&mu);
         int g = scan_gen;
-        if (!want_up) req_scan = 1;
+        if (!want_up && !ap_mode) req_scan = 1;
         pthread_mutex_unlock(&mu);
-        for (int i = 0; i < 100 && !want_up; i++) {             /* scan takes ~1.5 s */
+        for (int i = 0; i < 100 && !want_up && !ap_mode; i++) {             /* scan takes ~1.5 s */
             pthread_mutex_lock(&mu); int done = scan_gen != g; pthread_mutex_unlock(&mu);
             if (done) break;
             usleep(50000);
@@ -268,6 +312,35 @@ static void handle_client(int fd) {
         pthread_mutex_unlock(&mu);
         save_options();
         sendf(fd, "OK\nEND\n");
+    } else if (!strcmp(req, "AP_START") && arg1 && *arg1 && strlen(arg1) <= 32) {
+        char *pass = arg2 ? arg2 : (char *)"", *chs = strchr(pass, '\t');
+        if (chs) *chs++ = 0;
+        int ch = chs ? atoi(chs) : 6;
+        size_t pl = strlen(pass);
+        if (pl && (pl < 8 || pl > 63)) { sendf(fd, "ERR\tpassword must be 8-63 characters\nEND\n"); goto out; }
+        if (ch < 1 || ch > 13) { sendf(fd, "ERR\tchannel must be 1-13\nEND\n"); goto out; }
+        uint8_t pmk[32];
+        if (pl) pbkdf2_sha1(pass, (const uint8_t *)arg1, strlen(arg1), 4096, pmk, 32);
+        pthread_mutex_lock(&mu);
+        snprintf(ap_ssid, sizeof ap_ssid, "%s", arg1); ap_ch = ch; ap_rsn = pl > 0;
+        memcpy(ap_pmk, pmk, 32); req_ap_start = 1;
+        pthread_mutex_unlock(&mu);
+        memset(pmk, 0, sizeof pmk);
+        sendf(fd, "OK\nEND\n");
+    } else if (!strcmp(req, "AP_STOP")) {
+        pthread_mutex_lock(&mu); req_ap_stop = 1; pthread_mutex_unlock(&mu);
+        sendf(fd, "OK\nEND\n");
+    } else if (!strcmp(req, "CLIENTS")) {
+        pthread_mutex_lock(&mu);
+        if (ap_mode)
+            for (int i = 0; i < AP_MAX_STA; i++) if (A.sta[i].state >= 2) {
+                char ip[20]; dhcpd_ip_of(&DH, A.sta[i].mac, ip, sizeof ip);
+                const uint8_t *m = A.sta[i].mac;
+                sendf(fd, "client\t%02x:%02x:%02x:%02x:%02x:%02x\t%d\t%s\t%d\n", m[0], m[1], m[2], m[3], m[4], m[5],
+                      A.sta[i].rssi, ip, A.sta[i].state == 3);
+            }
+        pthread_mutex_unlock(&mu);
+        sendf(fd, "END\n");
     } else if (!strcmp(req, "QUIT")) {
         sendf(fd, "OK\nEND\n"); running = 0;
     } else sendf(fd, "ERR\tunknown request\nEND\n");
@@ -354,6 +427,9 @@ int main(int argc, char **argv) {
         }
         memset(pass, 0, sizeof pass);
         want_up = 1;
+    } else if (load_ap() == 0) {
+        printf("Starting saved access point \"%s\"\n", ap_ssid);
+        req_ap_start = 1;
     } else if (load_network() == 0) {
         printf("Reconnecting to saved network \"%s\"\n", L.ssid);
         want_up = 1;
@@ -377,14 +453,21 @@ int main(int argc, char **argv) {
     pthread_t th, ct;
     pthread_create(&th, NULL, host_to_air, NULL);
     pthread_create(&ct, NULL, control, &ls);
-    if (!want_up) req_scan = 1;
+    if (!want_up && !req_ap_start) req_scan = 1;
+    A.d = &D; A.verbose = 1;
+    memcpy(DH.server_mac, D.mac, 6);
 
     int dhcp_started = 0, fails = 0; long last_stat = wlan_now_ms(), last_ctl = 0, retry_at = 0;
     uint8_t eth[2048];
     while (running) {
         pthread_mutex_lock(&mu);
         int rc = req_connect, rd = req_disconnect, rs = req_scan, rr = req_reconnect;
-        req_connect = req_disconnect = req_scan = req_reconnect = 0;
+        int as = req_ap_start, ax = req_ap_stop;
+        req_connect = req_disconnect = req_scan = req_reconnect = req_ap_start = req_ap_stop = 0;
+        if (as) {
+            snprintf(A.ssid, sizeof A.ssid, "%s", ap_ssid); A.ch = ap_ch; A.rsn = ap_rsn;
+            memcpy(A.pmk, ap_pmk, 32);
+        }
         L.opt_shortpre = opt_shortpre; L.opt_hwcrypt = opt_hwcrypt;
         if (rc) {
             snprintf(L.ssid, sizeof L.ssid, "%s", new_ssid);
@@ -392,11 +475,52 @@ int main(int argc, char **argv) {
         }
         pthread_mutex_unlock(&mu);
 
+        if (ap_mode && (ax || as || rc)) {             /* leave AP mode */
+            ap_mode = 0; ap_stop(&A); netif_share_stop(&N); rt_set_led(&D, 0);
+            dhcp_started = 0; uplink[0] = 0;
+            if (ax) { unlink(SAVED_AP); set_state("idle"); req_scan = 1; printf("Access point stopped\n"); }
+        }
+        if (as) {                                      /* enter AP mode */
+            if (link_up) { printf("Disconnected from \"%s\"\n", L.ssid); go_down(1); }
+            want_up = 0; set_error("");
+            ap_start(&A);
+            dhcpd_load_dns(&DH);
+            if (netif_share_start(&N, uplink, sizeof uplink)) set_error("could not set up internet sharing");
+            printf("Sharing %s with access point clients\n", uplink[0] ? uplink : "nothing (no other internet connection)");
+            ap_mode = 1; save_ap(); set_state("ap"); rt_set_led(&D, 1);
+            continue;
+        }
+        if (ap_mode) {
+            int len;
+            r = ap_poll(&A, eth, &len, 200);
+            if (r == 1) {
+                uint8_t reply[600]; int rl = dhcpd_handle(&DH, eth, len, reply);
+                if (rl > 0) ap_send_eth(&A, reply, rl);
+                else { netif_write(&N, eth, len); rx_frames++; }
+            } else if (r == -1) { fprintf(stderr, "USB error: adapter unplugged?\n"); set_error("adapter unplugged"); break; }
+            if (wlan_now_ms() - last_ctl > 5000) {     /* follow the host's internet connection */
+                last_ctl = wlan_now_ms();
+                pthread_mutex_lock(&mu); A.rate_override = rate_override; pthread_mutex_unlock(&mu);
+                char u[32]; netif_current_uplink(&N, u, sizeof u);
+                if (strcmp(u, uplink)) {
+                    printf("Internet connection now %s\n", u[0] ? u : "none");
+                    snprintf(uplink, sizeof uplink, "%s", u); netif_share_uplink(&N, uplink);
+                    dhcpd_load_dns(&DH);
+                }
+            }
+            if (wlan_now_ms() - last_stat > 30000) {
+                printf("[ap] %d clients, %lu frames in, %lu out; lost: %lu dup, %lu mic, %lu replay\n",
+                       ap_clients(&A), rx_frames, tx_frames, A.rx_dup, A.rx_mic, A.rx_replay);
+                last_stat = wlan_now_ms();
+            }
+            continue;
+        }
         if (rd || rc) {
             if (link_up) printf("Disconnected from \"%s\"\n", L.ssid);
             go_down(1);
             want_up = rc; fails = 0; retry_at = 0; set_error("");
             if (rd) { unlink(SAVED_NET); set_state("idle"); }
+            if (rc) unlink(SAVED_AP);
         }
         if (rr && link_up && !rd && !rc) { printf("Reconnecting to apply settings\n"); go_down(1); }
         if (rs && !want_up) {
@@ -450,6 +574,7 @@ int main(int argc, char **argv) {
     pthread_join(th, NULL);       /* reader wakes within 250 ms */
     pthread_join(ct, NULL);       /* accept wakes within 250 ms */
     close(ls);
+    if (ap_mode) { ap_stop(&A); netif_share_stop(&N); ap_mode = 0; }
     go_down(1);
     netif_close(&N);
     rt_radio_off(&D);

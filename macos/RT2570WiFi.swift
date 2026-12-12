@@ -115,15 +115,22 @@ final class NetworkRow: NSView {
     private var sub: NSTextField?
     func update(detail: String, signal: Int?) {
         if sub?.stringValue != detail { sub?.stringValue = detail }
-        icon.image = wifiGlyph(signal)
+        icon.image = glyph(signal)
+    }
+    private func glyph(_ signal: Int?) -> NSImage? {
+        guard let s = symbol else { return wifiGlyph(signal) }
+        return NSImage(systemSymbolName: s, accessibilityDescription: nil)?.withSymbolConfiguration(.init(pointSize: 13, weight: .semibold))
     }
 
-    init(name: String, detail: String?, signal: Int?, active: Bool, secure: Bool, width: CGFloat, onClick: @escaping () -> Void) {
+    private var symbol: String?
+    init(name: String, detail: String?, signal: Int?, active: Bool, secure: Bool, width: CGFloat,
+         symbol: String? = nil, onClick: @escaping () -> Void) {
+        self.symbol = symbol
         self.onClick = onClick; self.active = active
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: detail == nil ? 36 : 44))
         let h = frame.height
         icon = NSImageView(frame: NSRect(x: 21, y: (h - 26) / 2 + 1, width: 26, height: 26))
-        icon.image = wifiGlyph(signal); icon.imageScaling = .scaleNone
+        icon.image = glyph(signal); icon.imageScaling = .scaleNone
         icon.contentTintColor = active ? .white : .labelColor
         addSubview(icon)
         let title = NSTextField(labelWithString: name)
@@ -209,6 +216,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
     var item: NSStatusItem!
     var status: [String: String]?           // nil = daemon not running
     var networks: [Network] = []
+    var clients: [[String]] = []            // access point mode: [mac, signal, ip, keyed]
+    var apMode: Bool { status?["mode"] == "ap" }
     var scanning = false
     var window: NSWindow?
     var fields: [String: NSTextField] = [:]
@@ -232,8 +241,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
     func refresh(then: (() -> Void)? = nil) {
         q.async {
             let s = Daemon.status()
+            let c = s?["mode"] == "ap" ? (Daemon.request(["CLIENTS"], timeout: 2) ?? []).filter { $0.first == "client" }.map { Array($0.dropFirst()) } : []
             DispatchQueue.main.async {
-                self.status = s
+                self.status = s; self.clients = c
                 self.updateIcon(); self.updateWindow()
                 if self.menuOpen, let m = self.item.menu {
                     if self.menuKey() != self.builtKey { self.rebuild(m) } else { self.updateCurrentRow() }
@@ -259,14 +269,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
 
     var iconKey = ""
     func updateIcon() {
-        let sig = connected ? Int(status?["signal"] ?? "") : nil
-        let tip = status == nil ? "USB Wi-Fi: driver off"
+        let sig = connected ? Int(status?["signal"] ?? "") : apMode ? -40 : nil
+        let tip = apMode ? "USB Wi-Fi: access point \(status?["ap_ssid"] ?? "")" : status == nil ? "USB Wi-Fi: driver off"
             : connected ? "USB Wi-Fi: \(currentSSID)" : "USB Wi-Fi: \(status?["state"] ?? "")"
         let key = "\(status != nil)|\(connected)|\(sig.map { bars($0) } ?? -1)|\(tip)"
         if key == iconKey { return }                 // only touch the status item when it changes
         iconKey = key
         item.button?.image = statusIcon(signal: sig, running: status != nil)
-        item.button?.appearsDisabled = !connected
+        item.button?.appearsDisabled = !connected && !apMode
         item.button?.toolTip = tip
     }
 
@@ -287,6 +297,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
         guard let st = status else { return "off" }
         let keys = ["state", "ssid", "secure", "rate_mode", "opt_adaptive", "opt_shortpre", "opt_hwcrypt", "error", "mode", "ap_ssid"]
         var k = keys.map { st[$0] ?? "" }.joined(separator: "|")
+        k += "|" + clients.map { $0.joined(separator: ",") }.joined(separator: ";")
         if st["rate_mode"] == "manual" { k += "|" + (st["rate"] ?? "") }
         k += "|\(scanning)|" + networks.map { "\($0.ssid)\($0.secure)\(bars($0.signal))" }.joined(separator: ",")
         return k
@@ -322,6 +333,29 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
             return
         }
         let state = st["state"] ?? ""
+        if apMode {
+            let n = Int(st["ap_clients"] ?? "") ?? 0
+            var detail = n == 1 ? "1 device" : "\(n) devices"
+            detail += " · channel \(st["ap_channel"] ?? "?")"
+            if let u = st["uplink"] { detail += u.isEmpty ? " · no internet to share" : " · sharing \(u)" }
+            m.addItem(viewItem(NetworkRow(name: st["ap_ssid"] ?? "", detail: detail, signal: nil, active: true,
+                                          secure: st["ap_secure"] == "1", width: menuWidth, symbol: "personalhotspot") { [weak self] in self?.showWindow() }))
+            m.addItem(.separator())
+            m.addItem(sectionHeader("Connected Devices"))
+            if clients.isEmpty { m.addItem(note("No devices yet")) }
+            for c in clients where c.count >= 4 {
+                let name = c[2].isEmpty ? c[0] : c[2]
+                let detail = c[3] == "1" ? c[0] : "Joining…"
+                m.addItem(viewItem(NetworkRow(name: name, detail: detail, signal: Int(c[1]), active: false, secure: false,
+                                              width: menuWidth, symbol: "laptopcomputer.and.iphone") {}))
+            }
+            m.addItem(.separator())
+            add(m, "Stop Access Point", #selector(stopAP))
+            m.addItem(.separator())
+            add(m, "USB Wi-Fi Details…", #selector(showWindow))
+            add(m, "Quit USB Wi-Fi", #selector(quit), key: "q")
+            return
+        }
         if state == "connected" || state == "connecting" {
             let detail = currentDetail(st)
             let row = NetworkRow(name: currentSSID, detail: detail, signal: connected ? Int(st["signal"] ?? "") : nil,
@@ -340,6 +374,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
         if !connected { add(m, "Search Again", #selector(scanAgain)) }
         m.addItem(.separator())
         if state != "idle" { add(m, "Disconnect from \(currentSSID)", #selector(disconnect)) }
+        add(m, "Create Access Point…", #selector(createAP))
         let rm = NSMenu()
         let cur = st["rate_mode"] == "manual" ? Int(st["rate"] ?? "") ?? 0 : 0
         for r in rates {
@@ -410,6 +445,49 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
             a.informativeText = "The password must be 8 to 63 characters."
         }
     }
+
+    @objc func createAP() {
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = "Create Access Point"
+        a.informativeText = "The adapter becomes a Wi-Fi network that shares this Mac's internet connection. It stops being connected to other networks while it runs."
+        a.addButton(withTitle: "Create"); a.addButton(withTitle: "Cancel")
+        let name = NSTextField(string: UserDefaults.standard.string(forKey: "apName") ?? "\(Host.current().localizedName ?? "Mac") USB")
+        let pass = NSSecureTextField(string: "")
+        pass.placeholderString = "8 or more characters (blank = open)"
+        let ch = NSPopUpButton()
+        ch.addItems(withTitles: (1...13).map { "Channel \($0)" })
+        let saved = UserDefaults.standard.integer(forKey: "apChannel")
+        ch.selectItem(at: (saved >= 1 && saved <= 13 ? saved : 6) - 1)
+        let grid = NSGridView(views: [[NSTextField(labelWithString: "Network name:"), name],
+                                      [NSTextField(labelWithString: "Password:"), pass],
+                                      [NSTextField(labelWithString: "Channel:"), ch]])
+        grid.column(at: 0).xPlacement = .trailing
+        grid.rowSpacing = 8
+        grid.frame = NSRect(x: 0, y: 0, width: 320, height: 90)
+        name.widthAnchor.constraint(equalToConstant: 210).isActive = true
+        a.accessoryView = grid
+        a.window.initialFirstResponder = name
+        while true {
+            guard a.runModal() == .alertFirstButtonReturn else { return }
+            let n = name.stringValue, p = pass.stringValue
+            if n.isEmpty || n.utf8.count > 32 { a.informativeText = "The network name must be 1 to 32 characters."; continue }
+            if !p.isEmpty && (p.utf8.count < 8 || p.utf8.count > 63) { a.informativeText = "The password must be 8 to 63 characters, or blank for an open network."; continue }
+            if n.contains("\t") || p.contains("\t") { continue }
+            let c = ch.indexOfSelectedItem + 1
+            UserDefaults.standard.set(n, forKey: "apName"); UserDefaults.standard.set(c, forKey: "apChannel")
+            q.async {
+                let r = Daemon.request(["AP_START", n, p, String(c)])
+                DispatchQueue.main.async {
+                    if let e = r?.first, e.first == "ERR" { self.alert("Could not create the access point", e.dropFirst().joined(separator: " ")) }
+                    self.refresh()
+                }
+            }
+            return
+        }
+    }
+
+    @objc func stopAP() { q.async { _ = Daemon.request(["AP_STOP"]); DispatchQueue.main.async { self.refresh { self.rescan() } } } }
 
     @objc func disconnect() { q.async { _ = Daemon.request(["DISCONNECT"]); DispatchQueue.main.async { self.refresh { self.rescan() } } } }
     @objc func toggleOption(_ s: NSMenuItem) {
@@ -511,8 +589,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
             var v = st[k] ?? ""
             switch k {
             case "state":
-                v = ["connected": "Connected", "connecting": "Connecting…", "scanning": "Scanning…", "idle": "Not connected"][v] ?? v
+                v = ["connected": "Connected", "connecting": "Connecting…", "scanning": "Scanning…", "idle": "Not connected",
+                     "ap": "Access point (\(st["ap_clients"] ?? "0") devices)"][v] ?? v
                 if let e = st["error"], !e.isEmpty { v += " (\(e))" }
+            case "ssid": if st["mode"] == "ap" { v = st["ap_ssid"] ?? "" }
+            case "channel": if st["mode"] == "ap" { v = st["ap_channel"] ?? "" }
             case "signal": v = v.isEmpty ? "" : "\(v) dBm"
             case "rate": if let r = Int(v) { v = rateText(r) + (st["rate_mode"] == "manual" ? " (fixed)" : " (automatic)") }
             case "frames": v = "\(st["rx_frames"] ?? "0") / \(st["tx_frames"] ?? "0")"

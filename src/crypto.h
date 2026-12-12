@@ -19,6 +19,9 @@ void aes128_decrypt(const aes128 *c, const uint8_t in[16], uint8_t out[16]);
 /* RFC 3394 AES key unwrap. in has n+8 bytes; out gets n bytes. Returns 0 if IV checks out. */
 int aes_unwrap(const uint8_t kek[16], const uint8_t *in, size_t inlen, uint8_t *out);
 
+/* RFC 3394 AES key wrap: inlen a multiple of 8, >= 16; out gets inlen+8 bytes. */
+void aes_wrap(const uint8_t kek[16], const uint8_t *in, size_t inlen, uint8_t *out);
+
 /* CCMP (802.11 AES-CCM, M=8, L=2). nonce is 13 bytes. Returns 0 if MIC verifies. */
 int ccm_decrypt(const uint8_t key[16], const uint8_t nonce[13], const uint8_t *aad, size_t alen,
                 const uint8_t *ct, size_t clen, const uint8_t mic[8], uint8_t *pt);

@@ -221,7 +221,7 @@ static void send_ccmp(wlan_link *l, const uint8_t *da, const uint8_t *payload, i
     unlock();
 }
 
-static int ccmp_decrypt(const uint8_t *g, int len, const uint8_t key[16], uint8_t *pt, int *ptlen, uint64_t *pn) {
+int wlan_ccmp_decrypt(const uint8_t *g, int len, const uint8_t key[16], uint8_t *pt, int *ptlen, uint64_t *pn) {
     int qos = (g[0] & 0x80) != 0, h = qos ? 26 : 24;
     if (len < h + 8 + 8) return -1;
     const uint8_t *ch = g + h;
@@ -444,7 +444,7 @@ int wlan_poll(wlan_link *l, uint8_t *eth, int *len, unsigned timeout_ms) {
             if (!l->keys) continue;
             if (group && ((g[h+3] >> 6) & 3) != l->gtkid) continue;
             uint64_t pn;
-            if (ccmp_decrypt(g, flen, group ? l->gtk : l->ptk + 32, pt, &plen, &pn)) { l->rx_mic++; continue; }
+            if (wlan_ccmp_decrypt(g, flen, group ? l->gtk : l->ptk + 32, pt, &plen, &pn)) { l->rx_mic++; continue; }
             uint64_t *last = group ? &l->rx_pn_gc : &l->rx_pn_uc;
             if (pn <= *last) { l->rx_replay++; continue; }            /* replay */
             *last = pn;

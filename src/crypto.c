@@ -174,6 +174,24 @@ int aes_unwrap(const uint8_t kek[16], const uint8_t *in, size_t inlen, uint8_t *
     return 0;
 }
 
+/* RFC 3394 AES key wrap. in has n bytes (multiple of 8, >= 16); out gets n+8 bytes. */
+void aes_wrap(const uint8_t kek[16], const uint8_t *in, size_t inlen, uint8_t *out) {
+    size_t n = inlen / 8;
+    aes128 c; aes128_init(&c, kek);
+    uint8_t a[8], b[16];
+    memset(a, 0xa6, 8); memcpy(out + 8, in, inlen);
+    for (int j = 0; j <= 5; j++)
+        for (size_t i = 1; i <= n; i++) {
+            memcpy(b, a, 8); memcpy(b + 8, out + i * 8, 8);
+            aes128_encrypt(&c, b, b);
+            uint64_t t = (uint64_t)n * j + i;
+            memcpy(a, b, 8);
+            for (int k = 0; k < 8; k++) a[7-k] ^= (uint8_t)(t >> (8*k));
+            memcpy(out + i * 8, b + 8, 8);
+        }
+    memcpy(out, a, 8);
+}
+
 /* ---------------- CCM (M=8, L=2) ---------------- */
 static void ccm_mac(const aes128 *c, const uint8_t nonce[13], const uint8_t *aad, size_t alen,
                     const uint8_t *pt, size_t plen, uint8_t tag[16]) {

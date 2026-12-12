@@ -19,3 +19,10 @@ int  netif_write(netif *n, const uint8_t *buf, int len);
 void netif_close(netif *n);
 /* Start the OS DHCP client on the interface (macOS: ipconfig; Linux: prints a hint). */
 void netif_dhcp(netif *n);
+
+/* Access point mode: give the interface 192.168.230.1/24, turn on forwarding and NAT
+ * the client subnet out of the default-route interface (written to uplink; "" if none). */
+int  netif_share_start(netif *n, char *uplink, int ulen);
+int  netif_share_uplink(netif *n, const char *uplink);     /* re-point NAT after the uplink changes */
+void netif_current_uplink(netif *n, char *out, int len);
+void netif_share_stop(netif *n);                          /* undo; the interface is left unconfigured */
