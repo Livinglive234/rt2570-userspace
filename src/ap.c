@@ -111,6 +111,34 @@ static void drop_sta(ap_t *a, ap_sta *s, const char *why) {
     memset(s, 0, sizeof *s);
 }
 
+/* ---------- per-device policy ---------- */
+static ap_policy *pol(ap_t *a, const uint8_t *mac, int create) {
+    ap_policy *fr = NULL;
+    for (int i = 0; i < AP_MAX_POLICY; i++) {
+        if (a->pol[i].used && !memcmp(a->pol[i].mac, mac, 6)) return &a->pol[i];
+        if (!a->pol[i].used && !fr) fr = &a->pol[i];
+    }
+    if (!create || !fr) return NULL;
+    memset(fr, 0, sizeof *fr); memcpy(fr->mac, mac, 6); fr->used = 1;
+    return fr;
+}
+
+/* Token bucket: may `bytes` pass in this direction now? Bursts up to 1/4 s worth. */
+static int within_limit(ap_t *a, const uint8_t *mac, int bytes, int up) {
+    ap_policy *p = pol(a, mac, 0);
+    if (!p || !p->limit_kbps) return 1;
+    long now = wlan_now_ms();
+    double rate = p->limit_kbps * 1000.0 / 8 / 1000;             /* bytes per ms */
+    double cap = rate * 250; if (cap < 3000) cap = 3000;
+    double dt = (double)(now - p->tok_ms); p->tok_ms = now;
+    p->tok_up += dt * rate; if (p->tok_up > cap) p->tok_up = cap;
+    p->tok_down += dt * rate; if (p->tok_down > cap) p->tok_down = cap;
+    double *t = up ? &p->tok_up : &p->tok_down;
+    if (*t < bytes) { a->rate_drops++; return 0; }
+    *t -= bytes;
+    return 1;
+}
+
 /* ---------- CCMP ---------- */
 /* f holds the 802.11 header (hlen bytes); writes CCMP header, ciphertext and MIC. Returns frame length. */
 static int seal(uint8_t *f, int hlen, const uint8_t *pl, int plen, const uint8_t key[16], uint64_t pn, int keyid) {
@@ -228,6 +256,12 @@ static void on_mgmt(ap_t *a, const uint8_t *g, int flen, int rssi) {
     } else if (st == 0xb0) {                                    /* authentication */
         if (flen < 30 || (g[24] | g[25] << 8) != 0 || (g[26] | g[27] << 8) != 1) return;
         uint16_t status = 0;
+        ap_policy *pp = pol(a, sa, 0);
+        if (pp && pp->blocked) {
+            uint8_t b[6] = {0, 0, 2, 0, 1, 0};                  /* unspecified failure */
+            send_mgmt(a, 0xb0, sa, b, 6);
+            return;
+        }
         if (!s) {
             for (int i = 0; i < AP_MAX_STA && !s; i++) if (!a->sta[i].state) s = &a->sta[i];
             if (!s) status = 17;                                /* AP full */
@@ -301,6 +335,7 @@ static void send_data(ap_t *a, const uint8_t *da, const uint8_t *sa, const uint8
     uint8_t f[1700]; int group = da[0] & 1;
     ap_sta *s = group ? NULL : find(a, da);
     if (!group && (!s || s->state < 3)) return;
+    if (!group && !within_limit(a, da, plen, 0)) return;
     if (group && !ap_clients(a)) return;
     hdr(f, 0x08, 0x02 | (a->rsn ? 0x40 : 0), da, a->d->mac, sa);
     int n;
@@ -315,6 +350,29 @@ int ap_clients(ap_t *a) {
     for (int i = 0; i < AP_MAX_STA; i++) if (a->sta[i].state == 3) n++;
     return n;
 }
+
+void ap_kick(ap_t *a, const uint8_t mac[6]) {
+    lock();
+    ap_sta *s = find(a, mac);
+    if (s) { deauth(a, mac, 2); drop_sta(a, s, "disconnected from the menu"); }
+    unlock();
+}
+void ap_block(ap_t *a, const uint8_t mac[6], int on) {
+    lock();
+    ap_policy *p = pol(a, mac, on);
+    if (p) { p->blocked = on; if (!on && !p->limit_kbps) p->used = 0; }
+    ap_sta *s = on ? find(a, mac) : NULL;
+    if (s) { deauth(a, mac, 2); drop_sta(a, s, "blocked"); }
+    unlock();
+}
+void ap_limit(ap_t *a, const uint8_t mac[6], int kbps) {
+    lock();
+    ap_policy *p = pol(a, mac, kbps > 0);
+    if (p) { p->limit_kbps = kbps > 0 ? kbps : 0; p->tok_up = p->tok_down = 0; p->tok_ms = wlan_now_ms();
+             if (!kbps && !p->blocked) p->used = 0; }
+    unlock();
+}
+ap_policy *ap_policy_of(ap_t *a, const uint8_t mac[6]) { return pol(a, mac, 0); }
 
 int ap_start(ap_t *a) {
     lock();
@@ -414,6 +472,7 @@ int ap_poll(ap_t *a, uint8_t *eth, int *len, unsigned timeout_ms) {
         }
         if (plen < 8 || memcmp(body, "\xaa\xaa\x03\x00\x00", 5) || (body[5] != 0x00 && body[5] != 0xf8) ||
             (body[6] == 0x88 && body[7] == 0x8e) || plen - 6 + 12 > 1518) { unlock(); continue; }
+        if (!within_limit(a, s->mac, plen, 1)) { unlock(); continue; }
         s->rx_bytes += plen;
         const uint8_t *da = g + 16, *sa = g + 10;
         ap_sta *peer = (da[0] & 1) ? NULL : find(a, da);

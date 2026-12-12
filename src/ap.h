@@ -24,6 +24,14 @@ typedef struct {
     unsigned long rx_bytes, tx_bytes;
 } ap_sta;
 
+typedef struct {                        /* per-device policy, kept across reconnects */
+    uint8_t mac[6]; int used;
+    int blocked;
+    int limit_kbps;                     /* 0 = unlimited, applies to each direction */
+    double tok_up, tok_down; long tok_ms;
+} ap_policy;
+#define AP_MAX_POLICY 32
+
 typedef struct {
     rt2570 *d;
     char ssid[33]; int ch;
@@ -34,7 +42,8 @@ typedef struct {
     uint8_t gtk[16]; int gtkid; uint64_t gtk_pn;
     long start_ms, next_beacon;
     ap_frame *mcq; int mcq_n;           /* broadcasts held for after the beacon while anyone dozes */
-    unsigned long rx_mic, rx_replay, rx_dup;
+    unsigned long rx_mic, rx_replay, rx_dup, rate_drops;
+    ap_policy pol[AP_MAX_POLICY];
 } ap_t;
 
 int  ap_start(ap_t *a);                 /* sets the chip up and starts beaconing */
@@ -45,3 +54,9 @@ int  ap_send_eth(ap_t *a, const uint8_t *eth, int len);
  * 0 = nothing, -1 = USB error. */
 int  ap_poll(ap_t *a, uint8_t *eth, int *len, unsigned timeout_ms);
 int  ap_clients(ap_t *a);               /* clients with keys installed (or associated on an open AP) */
+/* Device controls (mac as 6 bytes). kick: deauthenticate now (it may rejoin);
+ * block: kick and refuse it until unblocked; limit: kb/s each way, 0 = none. */
+void ap_kick(ap_t *a, const uint8_t mac[6]);
+void ap_block(ap_t *a, const uint8_t mac[6], int on);
+void ap_limit(ap_t *a, const uint8_t mac[6], int kbps);
+ap_policy *ap_policy_of(ap_t *a, const uint8_t mac[6]);   /* NULL if none */

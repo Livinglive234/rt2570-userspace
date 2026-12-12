@@ -251,7 +251,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
     var item: NSStatusItem!
     var status: [String: String]?           // nil = daemon not running
     var networks: [Network] = []
-    var clients: [[String]] = []            // access point mode: [mac, signal, ip, keyed]
+    var clients: [[String]] = []            // access point mode: [mac, signal, ip, joined, limit_kbps]
+    var blocked: [String] = []              // MACs
+    var ifaces: [(name: String, ip: String)] = []
+    var portNames: [String: String] = [:]   // en0 -> "Wi-Fi", from networksetup
     var apMode: Bool { status?["mode"] == "ap" }
     var scanning = false
     var window: NSWindow?
@@ -265,6 +268,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
 
     func applicationDidFinishLaunching(_ n: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        loadPortNames()
         let menu = NSMenu(); menu.delegate = self; item.menu = menu
         refresh()
         // .common so it keeps firing while the menu is open (menu tracking blocks .default)
@@ -276,9 +280,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
     func refresh(then: (() -> Void)? = nil) {
         q.async {
             let s = Daemon.status()
-            let c = s?["mode"] == "ap" ? (Daemon.request(["CLIENTS"], timeout: 2) ?? []).filter { $0.first == "client" }.map { Array($0.dropFirst()) } : []
+            let ap = s?["mode"] == "ap"
+            let rows = ap ? (Daemon.request(["CLIENTS"], timeout: 2) ?? []) : []
+            let c = rows.filter { $0.first == "client" }.map { Array($0.dropFirst()) }
+            let b = rows.filter { $0.first == "blocked" && $0.count > 1 }.map { $0[1] }
+            let f = ap ? (Daemon.request(["IFACES"], timeout: 2) ?? []).filter { $0.first == "iface" && $0.count >= 3 }.map { (name: $0[1], ip: $0[2]) } : []
             DispatchQueue.main.async {
-                self.status = s; self.clients = c
+                self.status = s; self.clients = c; self.blocked = b; self.ifaces = f
                 self.updateIcon(); self.updateWindow()
                 if self.menuOpen, let m = self.item.menu {
                     if self.menuKey() != self.builtKey { self.rebuild(m) } else { self.updateCurrentRow() }
@@ -336,6 +344,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
         let keys = ["state", "ssid", "secure", "rate_mode", "opt_adaptive", "opt_shortpre", "opt_hwcrypt", "error", "mode", "ap_ssid"]
         var k = keys.map { st[$0] ?? "" }.joined(separator: "|")
         k += "|" + clients.map { $0.joined(separator: ",") }.joined(separator: ";")
+        k += "|" + blocked.joined(separator: ",") + "|" + ifaces.map { $0.name }.joined(separator: ",")
+        k += "|" + (st["uplink"] ?? "") + "|" + (st["uplink_choice"] ?? "")
         if st["rate_mode"] == "manual" { k += "|" + (st["rate"] ?? "") }
         k += "|\(scanning)|" + networks.map { "\($0.ssid)\($0.secure)\(bars($0.signal))" }.joined(separator: ",")
         return k
@@ -375,18 +385,53 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
             let n = Int(st["ap_clients"] ?? "") ?? 0
             var detail = n == 1 ? "1 device" : "\(n) devices"
             detail += " · channel \(st["ap_channel"] ?? "?")"
-            if let u = st["uplink"] { detail += u.isEmpty ? " · no internet to share" : " · sharing \(u)" }
+            if let u = st["uplink"] { detail += u.isEmpty ? " · no internet to share" : " · from \(portNames[u] ?? u)" }
             m.addItem(viewItem(NetworkRow(name: st["ap_ssid"] ?? "", detail: detail, signal: nil, active: true,
                                           secure: st["ap_secure"] == "1", width: menuWidth, symbol: "personalhotspot") { [weak self] in self?.showWindow() }))
             m.addItem(.separator())
             m.addItem(sectionHeader("Connected Devices"))
             if clients.isEmpty { m.addItem(note("No devices yet")) }
             for c in clients where c.count >= 4 {
-                let name = c[2].isEmpty ? c[0] : c[2]
-                let detail = c[3] == "1" ? c[0] : "Joining…"
-                m.addItem(viewItem(NetworkRow(name: name, detail: detail, signal: Int(c[1]), active: false, secure: false,
-                                              width: menuWidth, symbol: "laptopcomputer.and.iphone") {}))
+                let mac = c[0], limit = c.count > 4 ? Int(c[4]) ?? 0 : 0
+                let i = NSMenuItem(title: c[2].isEmpty ? mac : c[2], action: nil, keyEquivalent: "")
+                i.image = wifiGlyph(Int(c[1]))
+                let sm = NSMenu()
+                sm.addItem(note(mac))
+                sm.addItem(note(c[3] == "1" ? "Signal \(c[1]) dBm" : "Joining…"))
+                sm.addItem(.separator())
+                addMac(sm, "Disconnect", #selector(kickDevice(_:)), mac)
+                addMac(sm, "Block", #selector(blockDevice(_:)), mac)
+                sm.addItem(.separator())
+                sm.addItem(sectionHeader("Speed Limit"))
+                for (kbps, t) in [(0, "No Limit"), (256, "256 kb/s"), (1000, "1 Mb/s"), (2000, "2 Mb/s"), (5000, "5 Mb/s"), (10000, "10 Mb/s")] {
+                    let li = NSMenuItem(title: t, action: #selector(limitDevice(_:)), keyEquivalent: "")
+                    li.target = self; li.representedObject = [mac, String(kbps)]; li.state = kbps == limit ? .on : .off
+                    sm.addItem(li)
+                }
+                i.submenu = sm
+                if limit > 0 { i.toolTip = "Limited to \(limit) kb/s" }
+                m.addItem(i)
             }
+            if !blocked.isEmpty {
+                let bm = NSMenu()
+                for mac in blocked { addMac(bm, "Unblock \(mac)", #selector(unblockDevice(_:)), mac) }
+                let bi = NSMenuItem(title: "Blocked Devices", action: nil, keyEquivalent: ""); bi.submenu = bm; m.addItem(bi)
+            }
+            m.addItem(.separator())
+            let um = NSMenu()
+            let choice = st["uplink_choice"] ?? "", cur = st["uplink"] ?? ""
+            let auto = NSMenuItem(title: "Automatic" + (choice.isEmpty && !cur.isEmpty ? " (\(portName(cur)))" : ""), action: #selector(setUplink(_:)), keyEquivalent: "")
+            auto.target = self; auto.representedObject = ""; auto.state = choice.isEmpty ? .on : .off
+            um.addItem(auto); um.addItem(.separator())
+            for f in ifaces {
+                let i = NSMenuItem(title: "\(portName(f.name))  \(f.ip)", action: #selector(setUplink(_:)), keyEquivalent: "")
+                i.target = self; i.representedObject = f.name; i.state = choice == f.name ? .on : .off
+                um.addItem(i)
+            }
+            if !choice.isEmpty && !ifaces.contains(where: { $0.name == choice }) {
+                um.addItem(note("\(portName(choice)) is not connected: sharing \(cur.isEmpty ? "nothing" : portName(cur))"))
+            }
+            let ui = NSMenuItem(title: "Share Internet From", action: nil, keyEquivalent: ""); ui.submenu = um; m.addItem(ui)
             m.addItem(.separator())
             add(m, "Stop Access Point", #selector(stopAP))
             m.addItem(.separator())
@@ -529,6 +574,38 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
                 }
             }
             return
+        }
+    }
+
+    func addMac(_ m: NSMenu, _ t: String, _ sel: Selector, _ mac: String) {
+        let i = NSMenuItem(title: t, action: sel, keyEquivalent: ""); i.target = self; i.representedObject = mac; m.addItem(i)
+    }
+    func send(_ fields: [String]) { q.async { _ = Daemon.request(fields); DispatchQueue.main.async { self.refresh() } } }
+    @objc func kickDevice(_ s: NSMenuItem) { if let mac = s.representedObject as? String { send(["KICK", mac]) } }
+    @objc func blockDevice(_ s: NSMenuItem) { if let mac = s.representedObject as? String { send(["BLOCK", mac, "1"]) } }
+    @objc func unblockDevice(_ s: NSMenuItem) { if let mac = s.representedObject as? String { send(["BLOCK", mac, "0"]) } }
+    @objc func limitDevice(_ s: NSMenuItem) { if let v = s.representedObject as? [String], v.count == 2 { send(["LIMIT", v[0], v[1]]) } }
+    @objc func setUplink(_ s: NSMenuItem) { send(["AP_UPLINK", s.representedObject as? String ?? ""]) }
+
+    /// "Wi-Fi (en0)" style names from networksetup; VPN tunnels and unknowns keep the device name.
+    func portName(_ dev: String) -> String {
+        if let n = portNames[dev] { return "\(n) (\(dev))" }
+        if dev.hasPrefix("utun") || dev.hasPrefix("ipsec") || dev.hasPrefix("ppp") { return "VPN (\(dev))" }
+        return dev
+    }
+    func loadPortNames() {
+        DispatchQueue.global().async {
+            let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
+            p.arguments = ["-listallhardwareports"]; let out = Pipe(); p.standardOutput = out
+            guard (try? p.run()) != nil else { return }
+            let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            p.waitUntilExit()
+            var names = [String: String](), port: String?
+            for line in text.split(separator: "\n") {
+                if line.hasPrefix("Hardware Port: ") { port = String(line.dropFirst(15)) }
+                else if line.hasPrefix("Device: "), let pt = port { names[String(line.dropFirst(8))] = pt }
+            }
+            DispatchQueue.main.async { self.portNames = names }
         }
     }
 

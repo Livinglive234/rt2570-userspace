@@ -83,6 +83,16 @@ channel 1-13, up to 8 devices) that shares the Mac's other internet connection:
   Stopping the access point undoes all three. Linux uses `ip_forward` and iptables
   MASQUERADE.
 
+Devices: each connected device in the menu has **Disconnect** (it may rejoin), **Block**
+(disconnect and refuse it until unblocked under Blocked Devices) and a **Speed Limit**
+(256 kb/s to 10 Mb/s each way, enforced in the driver by dropping frames over the
+limit). Blocks and limits are saved by MAC address.
+
+**Share Internet From** picks the source: Automatic follows the Mac's default route, or
+choose an interface (Wi-Fi, Ethernet, a VPN tunnel...). A source that isn't the default
+route gets the clients' traffic through pf `route-to` (Linux: a routing table for
+192.168.230.0/24); if it goes away, sharing falls back to the default route.
+
 The access point is remembered and comes back when the driver starts.
 
 The app talks to `rt2570d` on 127.0.0.1:47570; you can too:
@@ -92,6 +102,8 @@ printf 'RATE\t108\n' | nc 127.0.0.1 47570        # TX rate in 500 kb/s units; 0 
 printf 'OPT\tadaptive\t1\n' | nc 127.0.0.1 47570  # see src/daemon.c for all requests
 printf 'AP_START\tMyNet\tpassword\t6\n' | nc 127.0.0.1 47570
 printf 'CLIENTS\n' | nc 127.0.0.1 47570
+printf 'LIMIT\taa:bb:cc:dd:ee:ff\t1000\n' | nc 127.0.0.1 47570   # kb/s, 0 = none
+printf 'AP_UPLINK\ten7\n' | nc 127.0.0.1 47570                  # empty = automatic
 ```
 
 Other tools: `rt2570-join` (association/handshake/DHCP test), `tests/crypto_test.c`

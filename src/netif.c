@@ -104,11 +104,22 @@ int netif_share_start(netif *n, char *uplink, int ulen) {
 }
 
 int netif_share_uplink(netif *n, const char *uplink) {
-    (void)n;
-    char cmd[300];
+    char cmd[700], def[32], gw[64] = "";
     if (!uplink[0]) { system("pfctl -a com.apple/250.rt2570 -F all 2>/dev/null"); return 0; }
-    snprintf(cmd, sizeof cmd, "echo 'nat on %s inet from 192.168.230.0/24 to any -> (%s)' | "
-             "pfctl -a com.apple/250.rt2570 -f - 2>/dev/null", uplink, uplink);
+    uplink_name(def, sizeof def);
+    /* Not the default route: send the clients' traffic to that interface with pf route-to,
+     * via its router (none for point-to-point links such as VPN tunnels). */
+    char route[160] = "";
+    if (strcmp(def, uplink)) {
+        snprintf(cmd, sizeof cmd, "ipconfig getoption %s router 2>/dev/null", uplink);
+        FILE *p = popen(cmd, "r");
+        if (p) { if (fgets(gw, sizeof gw, p)) gw[strcspn(gw, "\n")] = 0; pclose(p); }
+        for (char *c = gw; *c; c++) if (!((*c >= '0' && *c <= '9') || *c == '.')) { gw[0] = 0; break; }
+        if (gw[0]) snprintf(route, sizeof route, "pass in quick on %s route-to (%s %s) inet from 192.168.230.0/24 to !192.168.230.0/24\n", n->name, uplink, gw);
+        else snprintf(route, sizeof route, "pass in quick on %s route-to %s inet from 192.168.230.0/24 to !192.168.230.0/24\n", n->name, uplink);
+    }
+    snprintf(cmd, sizeof cmd, "printf 'nat on %s inet from 192.168.230.0/24 to any -> (%s)\n%s' | "
+             "pfctl -a com.apple/250.rt2570 -f - 2>/dev/null", uplink, uplink, route);
     if (sh(cmd)) return -1;
     if (!pf_token[0]) {                                /* enable pf with a reference we release later */
         FILE *p = popen("pfctl -E 2>&1 | awk '/Token/{print $NF}'", "r");
@@ -186,11 +197,19 @@ void netif_current_uplink(netif *n, char *out, int len) {
 }
 int netif_share_uplink(netif *n, const char *uplink) {
     (void)n; char cmd[256];
+    if (!uplink[0]) system("ip rule del from 192.168.230.0/24 table 230 2>/dev/null; ip route flush table 230 2>/dev/null");
     if (lin_uplink[0]) { snprintf(cmd, sizeof cmd, "iptables -t nat -D POSTROUTING -s 192.168.230.0/24 -o %s -j MASQUERADE 2>/dev/null", lin_uplink); system(cmd); }
     snprintf(lin_uplink, sizeof lin_uplink, "%s", uplink);
     if (!uplink[0]) return 0;
     snprintf(cmd, sizeof cmd, "iptables -t nat -A POSTROUTING -s 192.168.230.0/24 -o %s -j MASQUERADE", uplink);
-    return system(cmd) ? -1 : 0;
+    if (system(cmd)) return -1;
+    /* clients' traffic leaves through this interface even if it isn't the default route */
+    system("ip rule del from 192.168.230.0/24 table 230 2>/dev/null; ip route flush table 230 2>/dev/null");
+    snprintf(cmd, sizeof cmd, "gw=$(ip route show default dev %s | awk '{print $3; exit}'); "
+             "ip route add default ${gw:+via $gw} dev %s table 230 && ip route add 192.168.230.0/24 dev %s table 230 && "
+             "ip rule add from 192.168.230.0/24 table 230", uplink, uplink, n->name);
+    system(cmd);
+    return 0;
 }
 int netif_share_start(netif *n, char *uplink, int ulen) {
     char cmd[200];
