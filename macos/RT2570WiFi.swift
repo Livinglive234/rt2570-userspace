@@ -199,6 +199,34 @@ final class HeaderRow: NSView {
     }
 }
 
+/// A plain text item that runs its action without closing the menu (a normal NSMenuItem
+/// always closes it). Drawn like a standard menu item, with the accent highlight on hover.
+final class StayOpenRow: NSView {
+    let action: () -> Void
+    let label: NSTextField
+    var hover = false { didSet { if hover != oldValue { needsDisplay = true; label.textColor = hover ? .white : .labelColor } } }
+    init(title: String, width: CGFloat, action: @escaping () -> Void) {
+        self.action = action
+        label = NSTextField(labelWithString: title)
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: 24))
+        label.font = .menuFont(ofSize: 0)
+        label.frame = NSRect(x: 14, y: 3, width: width - 28, height: 17)
+        addSubview(label)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+        setAccessibilityRole(.menuItem); setAccessibilityLabel(title)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override func draw(_ r: NSRect) {
+        if hover {
+            NSColor.controlAccentColor.setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 5, dy: 0), xRadius: 5, yRadius: 5).fill()
+        }
+    }
+    override func mouseEntered(with e: NSEvent) { hover = true }
+    override func mouseExited(with e: NSEvent) { hover = false }
+    override func mouseUp(with e: NSEvent) { hover = false; DispatchQueue.main.async(execute: action) }
+}
+
 func viewItem(_ v: NSView) -> NSMenuItem { let i = NSMenuItem(); i.view = v; return i }
 func sectionHeader(_ t: String) -> NSMenuItem {
     if #available(macOS 14, *) { return NSMenuItem.sectionHeader(title: t) }
@@ -373,7 +401,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
         if others.isEmpty && !scanning { m.addItem(note(connected ? "Disconnect to search for networks" : "No networks found")) }
         if !connected { add(m, "Search Again", #selector(scanAgain)) }
         m.addItem(.separator())
-        if state != "idle" { add(m, "Disconnect from \(currentSSID)", #selector(disconnect)) }
+        if state != "idle" {
+            m.addItem(viewItem(StayOpenRow(title: "Disconnect from \(currentSSID)", width: menuWidth) { [weak self] in self?.disconnect() }))
+        }
         add(m, "Create Access Point…", #selector(createAP))
         let rm = NSMenu()
         let cur = st["rate_mode"] == "manual" ? Int(st["rate"] ?? "") ?? 0 : 0
