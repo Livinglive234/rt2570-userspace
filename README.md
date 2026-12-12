@@ -20,12 +20,12 @@ interface.
 
 | Feature | macOS | Linux | Windows |
 |---|---|---|---|
-| Chip/radio init, scanning | ✅ | untested | — |
-| Open and WPA2-PSK (CCMP) association, group rekeys | ✅ | untested | — |
-| OS network interface | ✅ `feth` pair + BPF | TAP, untested | — |
+| Chip/radio init, scanning | ✅ | ✅ | — |
+| Open and WPA2-PSK (CCMP) association, group rekeys | ✅ | ✅ WPA2 join tested | — |
+| OS network interface | ✅ `feth` pair + BPF | ✅ TAP | — |
 | TX rates 1–54 Mb/s, adaptive rate, short preamble, hardware CCMP | ✅ | untested | — |
-| Access point: WPA2, DHCP, NAT, device controls | built, untested | untested | — |
-| Kernel-driver front end | n/a | written, untested | — |
+| Access point: WPA2, DHCP, NAT, device controls | ✅ a device joined and got internet | beacons only | — |
+| Kernel-driver front end | n/a | ✅ | — |
 | GUI | ✅ menu bar app | tray app, tested in XFCE, KDE, GNOME | tray app, uncompiled |
 
 Measured on macOS: DHCP, DNS, ping and HTTP through the interface; downloads around
