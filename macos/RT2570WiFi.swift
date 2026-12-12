@@ -167,8 +167,7 @@ final class NetworkRow: NSView {
     override func mouseEntered(with e: NSEvent) { hover = true }
     override func mouseExited(with e: NSEvent) { hover = false }
     override func mouseUp(with e: NSEvent) {
-        enclosingMenuItem?.menu?.cancelTracking()
-        DispatchQueue.main.async(execute: onClick)
+        runAfterMenuCloses(enclosingMenuItem?.menu, onClick)
     }
 }
 
@@ -193,9 +192,8 @@ final class HeaderRow: NSView {
     }
     required init?(coder: NSCoder) { fatalError() }
     @objc func flip(_ s: NSSwitch) {
-        enclosingMenuItem?.menu?.cancelTracking()
         let on = s.state == .on
-        DispatchQueue.main.async { self.onToggle(on) }
+        runAfterMenuCloses(enclosingMenuItem?.menu) { self.onToggle(on) }
     }
 }
 
@@ -225,6 +223,15 @@ final class StayOpenRow: NSView {
     override func mouseEntered(with e: NSEvent) { hover = true }
     override func mouseExited(with e: NSEvent) { hover = false }
     override func mouseUp(with e: NSEvent) { hover = false; DispatchQueue.main.async(execute: action) }
+}
+
+/// Actions that open a window or a password prompt must wait until the menu has really
+/// closed: while it is still tracking it keeps the keyboard, and the prompt can't be typed in.
+var pendingMenuAction: (() -> Void)?
+func runAfterMenuCloses(_ menu: NSMenu?, _ action: @escaping () -> Void) {
+    guard let m = menu else { DispatchQueue.main.async(execute: action); return }
+    pendingMenuAction = action
+    m.cancelTracking()
 }
 
 func viewItem(_ v: NSView) -> NSMenuItem { let i = NSMenuItem(); i.view = v; return i }
@@ -312,7 +319,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
 
     var menuOpen = false
     func menuWillOpen(_ m: NSMenu) { menuOpen = true; if !connected { rescan() } }
-    func menuDidClose(_ m: NSMenu) { menuOpen = false }
+    func menuDidClose(_ m: NSMenu) {
+        menuOpen = false
+        if let a = pendingMenuAction { pendingMenuAction = nil; DispatchQueue.main.async(execute: a) }
+    }
     func menuNeedsUpdate(_ m: NSMenu) { rebuild(m) }
 
     let menuWidth: CGFloat = 300
@@ -538,13 +548,25 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
         }
         let esc = exe.replacingOccurrences(of: "'", with: "'\\''")
         let cmd = "'\(esc)' >> /var/log/rt2570d.log 2>&1 < /dev/null &"
-        let script = "do shell script \"\(cmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))\" with administrator privileges with prompt \"RT2570 Wi-Fi wants to start the adapter driver.\""
-        var err: NSDictionary?
-        NSAppleScript(source: script)?.executeAndReturnError(&err)
-        if let e = err, (e[NSAppleScript.errorNumber] as? Int) != -128 {
-            alert("Could not start the driver", e[NSAppleScript.errorMessage] as? String ?? "\(e)")
+        let script = "do shell script \"\(cmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))\" with administrator privileges with prompt \"RT2570 Wi-Fi wants to start the USB Wi-Fi driver.\""
+        // osascript in the background, so the app keeps running while the password prompt is up
+        DispatchQueue.global().async {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            p.arguments = ["-e", script]
+            let errPipe = Pipe(); p.standardError = errPipe; p.standardOutput = Pipe()
+            do { try p.run() } catch {
+                DispatchQueue.main.async { self.alert("Could not start the driver", "\(error)") }; return
+            }
+            p.waitUntilExit()
+            let msg = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            DispatchQueue.main.async {
+                if p.terminationStatus != 0 && !msg.contains("-128") {     // -128: the user cancelled
+                    self.alert("Could not start the driver", msg.trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+                self.refresh(); DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.refresh { self.rescan() } }
+            }
         }
-        self.refresh(); DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.refresh { self.rescan() } }
     }
 
     @objc func stopDriver() { q.async { _ = Daemon.request(["QUIT"]); DispatchQueue.main.async { self.status = nil; self.networks = []; self.updateIcon(); self.updateWindow() } } }
