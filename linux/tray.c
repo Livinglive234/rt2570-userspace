@@ -13,6 +13,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <sys/wait.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -343,6 +344,16 @@ static void create_ap(void) {
 /* ---------------- driver on/off ---------------- */
 
 static gboolean show_error(gpointer p);
+/* pkexec exits 126 when the prompt is dismissed (say nothing) and 127 when not allowed. */
+static void driver_exited(GPid pid, gint status, gpointer u) {
+    (void)u;
+    g_spawn_close_pid(pid);
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 127) {
+        char **m = g_new0(char *, 3); m[0] = g_strdup("Could not start the driver");
+        m[1] = g_strdup("Starting it needs an administrator's password, and no password prompt could be shown or it was refused.");
+        show_error(m);
+    }
+}
 static void start_driver(void) {
     if (!adapter_attached()) {
         attached = 0; update_icon(); built_key[0] = 0; rebuild();
@@ -356,11 +367,14 @@ static void start_driver(void) {
     char *q = g_shell_quote(exe);
     char *cmd = g_strdup_printf("umask 077; exec %s >> /var/log/rt2570d.log 2>&1 < /dev/null", q);
     char *argv[] = {"pkexec", "/bin/sh", "-c", cmd, NULL};
-    GError *e = NULL;
-    if (!g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, &e)) {
+    GError *e = NULL; GPid pid;
+    /* DO_NOT_REAP_CHILD: otherwise GLib double-forks, pkexec's parent is gone and it
+     * refuses to run ("dead parents"). pkexec lives as long as the driver does. */
+    if (!g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_DO_NOT_REAP_CHILD, NULL, NULL, &pid, &e)) {
         char **m = g_new0(char *, 3); m[0] = g_strdup("Could not start the driver"); m[1] = g_strdup(e->message);
         show_error(m); g_error_free(e);
-    }
+    } else
+        g_child_watch_add(pid, driver_exited, NULL);
     g_free(q); g_free(cmd);
 }
 
@@ -443,7 +457,12 @@ static void rebuild(void) {
     g_strlcpy(built_key, k->str, sizeof built_key); g_string_free(k, TRUE);
 
     building = 1;
-    GtkWidget *m = gtk_menu_new();
+    /* Refill the same menu: handing the indicator a new one closes it while it's open. */
+    static GtkWidget *m;
+    if (!m) { m = gtk_menu_new(); app_indicator_set_menu(ind, GTK_MENU(m)); }
+    GList *old = gtk_container_get_children(GTK_CONTAINER(m));
+    for (GList *l = old; l; l = l->next) gtk_widget_destroy(l->data);
+    g_list_free(old);
     char t[256], r[16];
     int up = cur && cur->up;
 
@@ -550,7 +569,6 @@ static void rebuild(void) {
     action(m, "Quit", G_CALLBACK(on_quit), NULL, NULL, NULL);
 done:
     gtk_widget_show_all(m);
-    app_indicator_set_menu(ind, GTK_MENU(m));        /* the indicator takes the new menu */
     building = 0;
 }
 
