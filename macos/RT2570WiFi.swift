@@ -399,7 +399,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
                                           width: menuWidth) { [weak self] in self?.join(n.ssid) }))
         }
         if others.isEmpty && !scanning { m.addItem(note(connected ? "Disconnect to search for networks" : "No networks found")) }
-        if !connected { add(m, "Search Again", #selector(scanAgain)) }
+        if !connected { m.addItem(viewItem(StayOpenRow(title: "Search Again", width: menuWidth) { [weak self] in self?.rescan() })) }
         m.addItem(.separator())
         if state != "idle" {
             m.addItem(viewItem(StayOpenRow(title: "Disconnect from \(currentSSID)", width: menuWidth) { [weak self] in self?.disconnect() }))
