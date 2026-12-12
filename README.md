@@ -14,8 +14,8 @@ interface.
 
 | Platform | State |
 |---|---|
-| macOS | Working: station mode, WPA2, speed options, access point with sharing (access point not yet tested on hardware), menu bar app |
-| Linux | **Incomplete.** Builds and runs (tested on Debian 13, arm64, in a VM). The kernel's `rt2500usb` driver normally loads for `13b1:000d`; then `rt2570d` leaves the adapter to it and is a front end to NetworkManager (status, scan, connect, disconnect: tested, including a failed join). With `RT2570_USERSPACE=1`, or without the kernel driver, it drives the chip itself through a TAP interface: scanning, joining a WPA2 network (DHCP, traffic) and access point beacons tested; access point clients not yet. Tray app (`rt2570-tray`): tested in XFCE, KDE Plasma (X11) and GNOME (Wayland). |
+| macOS | Working: station mode, WPA2, speed options, access point with sharing and device controls, menu bar app |
+| Linux | Working (tested on Debian 13, arm64, in a VM). The kernel's `rt2500usb` driver normally loads for `13b1:000d`; then `rt2570d` leaves the adapter to it and is a front end to NetworkManager, with a menu item to switch to the full driver. The full driver (`RT2570_USERSPACE=1`, or no kernel driver) runs the chip through a TAP interface: scanning, WPA2 joining and the access point with a real device tested; data rate and speed options are the same code as on macOS but untested here. Tray app (`rt2570-tray`): tested in XFCE, KDE Plasma and GNOME. |
 | Windows | **Incomplete.** Only the tray app (`windows/tray.c`, uncompiled). The driver itself isn't ported: it needs a libusb-win32 backend for Windows 2000, threading without condition variables, and TAP-Windows. |
 
 | Feature | macOS | Linux | Windows |
@@ -23,8 +23,8 @@ interface.
 | Chip/radio init, scanning | ✅ | ✅ | — |
 | Open and WPA2-PSK (CCMP) association, group rekeys | ✅ | ✅ WPA2 join tested | — |
 | OS network interface | ✅ `feth` pair + BPF | ✅ TAP | — |
-| TX rates 1–54 Mb/s, adaptive rate, short preamble, hardware CCMP | ✅ | untested | — |
-| Access point: WPA2, DHCP, NAT, device controls | ✅ a device joined and got internet | beacons only | — |
+| TX rates 1–54 Mb/s, adaptive rate, short preamble, hardware CCMP | ✅ | same code, untested | — |
+| Access point: WPA2, DHCP, NAT, device controls | ✅ | ✅ | — |
 | Kernel-driver front end | n/a | ✅ | — |
 | GUI | ✅ menu bar app | tray app, tested in XFCE, KDE, GNOME | tray app, uncompiled |
 
