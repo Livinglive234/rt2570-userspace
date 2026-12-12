@@ -509,7 +509,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
             q.async {
                 let r = Daemon.request(["AP_START", n, p, String(c)])
                 DispatchQueue.main.async {
-                    if let e = r?.first, e.first == "ERR" { self.alert("Could not create the access point", e.dropFirst().joined(separator: " ")) }
+                    if let e = r?.first, e.first == "ERR" {
+                        let msg = e.dropFirst().joined(separator: " ")
+                        self.alert("Could not create the access point", msg == "unknown request"
+                            ? "The running driver is older than this app. Turn USB Wi-Fi off and on again with the switch at the top of the menu, then try again."
+                            : msg)
+                    }
                     self.refresh()
                 }
             }
