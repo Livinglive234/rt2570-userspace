@@ -84,8 +84,10 @@ access point with its devices and internet source, Data Rate and Speed Options, 
 checkbox that starts the driver (through `pkexec`) or turns it off. It is an AppIndicator
 (StatusNotifierItem), so it appears in KDE Plasma, XFCE, Cinnamon, MATE, LXQt and Budgie,
 and in GNOME with the AppIndicator extension (enabled by default on Ubuntu and Fedora).
-When the kernel driver runs the adapter, the menu says so and offers what works through
-NetworkManager. Icons are SVG, so GTK's SVG loader (`librsvg2-common`) must be installed,
+**Open USB Wi-Fi…** (or a middle click on the icon) opens a window with the same
+controls; unlike the panel's menu it stays open after Search Again and resizes as the list
+changes. When the kernel driver runs the adapter, the menu says so, offers what works through
+NetworkManager, and has **Use the USB Wi-Fi Driver** (and back again), remembered per user. Icons are SVG, so GTK's SVG loader (`librsvg2-common`) must be installed,
 which every full desktop already has.
 
 ```sh

@@ -155,6 +155,7 @@ static snapshot *fetch(void) {
 
 static void rebuild(void);
 static void update_icon(void);
+static void window_refresh(void);
 
 static gboolean apply_snapshot(gpointer p) {
     snapshot_free(cur); cur = p;
@@ -354,6 +355,18 @@ static void driver_exited(GPid pid, gint status, gpointer u) {
         show_error(m);
     }
 }
+/* Which driver runs the adapter when Linux has its own (rt2500usb): remembered per user in
+ * ~/.config/rt2570-tray/ours, a flag file; starting with it set passes RT2570_USERSPACE=1. */
+static char *pref_path(void) { return g_build_filename(g_get_user_config_dir(), "rt2570-tray", "ours", NULL); }
+static int prefer_ours(void) { char *p = pref_path(); int r = !access(p, F_OK); g_free(p); return r; }
+static void set_prefer_ours(int on) {
+    char *p = pref_path();
+    if (on) { char *d = g_path_get_dirname(p); g_mkdir_with_parents(d, 0700); g_free(d); g_file_set_contents(p, "", 0, NULL); }
+    else unlink(p);
+    g_free(p);
+}
+static int kernel_driver_present(void) { return !access("/sys/module/rt2500usb", F_OK); }
+
 static void start_driver(void) {
     if (!adapter_attached()) {
         attached = 0; update_icon(); built_key[0] = 0; rebuild();
@@ -365,7 +378,8 @@ static void start_driver(void) {
     snprintf(exe, sizeof exe, "%s/rt2570d", self_dir);
     if (access(exe, X_OK)) snprintf(exe, sizeof exe, "rt2570d");
     char *q = g_shell_quote(exe);
-    char *cmd = g_strdup_printf("umask 077; exec %s >> /var/log/rt2570d.log 2>&1 < /dev/null", q);
+    char *cmd = g_strdup_printf("umask 077; %sexec %s >> /var/log/rt2570d.log 2>&1 < /dev/null",
+                                prefer_ours() ? "RT2570_USERSPACE=1 " : "", q);
     char *argv[] = {"pkexec", "/bin/sh", "-c", cmd, NULL};
     GError *e = NULL; GPid pid;
     /* DO_NOT_REAP_CHILD: otherwise GLib double-forks, pkexec's parent is gone and it
@@ -376,6 +390,21 @@ static void start_driver(void) {
     } else
         g_child_watch_add(pid, driver_exited, NULL);
     g_free(q); g_free(cmd);
+}
+
+/* Switching drivers: stop this one, wait for its socket to go, start the other. */
+static gboolean restart_when_stopped(gpointer u) {
+    int *tries = u;
+    reply *r = request((const char *const[]){"STATUS"}, 1, 1);
+    if (r) { reply_free(r); if (++*tries < 40) return G_SOURCE_CONTINUE; }
+    g_free(tries); start_driver();
+    return G_SOURCE_REMOVE;
+}
+static void on_switch_driver(GtkMenuItem *i, gpointer u) {
+    (void)i; (void)u; if (building) return;
+    set_prefer_ours(kernel_mode());
+    send_req(NULL, 1, "QUIT");
+    g_timeout_add(250, restart_when_stopped, g_new0(int, 1));
 }
 
 /* ---------------- menu ---------------- */
@@ -402,6 +431,7 @@ static void on_option(GtkCheckMenuItem *i, gpointer u) {
 static void on_search(GtkMenuItem *i, gpointer u) { (void)i; (void)u; rescan(); }
 static void on_create_ap(GtkMenuItem *i, gpointer u) { (void)i; (void)u; create_ap(); }
 static void on_quit(GtkMenuItem *i, gpointer u) { (void)i; (void)u; gtk_main_quit(); }
+static void on_open_window(GtkMenuItem *i, gpointer u);
 
 static GtkWidget *add(GtkWidget *menu, GtkWidget *item) { gtk_menu_shell_append(GTK_MENU_SHELL(menu), item); return item; }
 static GtkWidget *label_item(GtkWidget *menu, const char *t) { GtkWidget *i = add(menu, gtk_menu_item_new_with_label(t)); gtk_widget_set_sensitive(i, FALSE); return i; }
@@ -466,6 +496,9 @@ static void rebuild(void) {
     char t[256], r[16];
     int up = cur && cur->up;
 
+    GtkWidget *open = action(m, "Open USB Wi-Fi…", G_CALLBACK(on_open_window), NULL, NULL, NULL);
+    app_indicator_set_secondary_activate_target(ind, open);     /* middle click opens it too */
+    sep(m);
     GtkWidget *onoff = add(m, gtk_check_menu_item_new_with_label("USB Wi-Fi"));
     gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(onoff), up);
     g_signal_connect(onoff, "toggled", G_CALLBACK(on_toggle_driver), NULL);
@@ -476,7 +509,11 @@ static void rebuild(void) {
         goto done;
     }
     if (si("proto") < APP_PROTO) label_item(m, "The driver is older than this app: turn USB Wi-Fi off and on");
-    if (kernel_mode()) label_item(m, "Run by the Linux kernel driver: speed and access point need the USB Wi-Fi driver");
+    if (kernel_mode()) {
+        label_item(m, "Run by the Linux kernel driver: speed options and the access point need the USB Wi-Fi driver");
+        action(m, "Use the USB Wi-Fi Driver", G_CALLBACK(on_switch_driver), NULL, NULL, NULL);
+    } else if (kernel_driver_present())
+        action(m, "Use the Linux Kernel Driver", G_CALLBACK(on_switch_driver), NULL, NULL, NULL);
 
     if (ap_mode()) {
         snprintf(t, sizeof t, "Access point \"%s\" · channel %s", sv("ap_ssid"), sv("ap_channel")); label_item(m, t);
@@ -569,7 +606,189 @@ static void rebuild(void) {
     action(m, "Quit", G_CALLBACK(on_quit), NULL, NULL, NULL);
 done:
     gtk_widget_show_all(m);
+    window_refresh();
     building = 0;
+}
+
+/* ---------------- window ----------------
+ * The tray menu is drawn by the desktop's panel, which closes it on every click and
+ * doesn't resize it while open. This window is ours: it stays open, grows and shrinks
+ * with the list, and updates live. Same data and requests as the menu. */
+
+static GtkWidget *win, *win_box;
+
+static GtkWidget *wlabel(GtkWidget *box, const char *text, int dim, int bold) {
+    GtkWidget *l = gtk_label_new(text);
+    gtk_label_set_xalign(GTK_LABEL(l), 0); gtk_label_set_ellipsize(GTK_LABEL(l), PANGO_ELLIPSIZE_END);
+    if (dim) gtk_style_context_add_class(gtk_widget_get_style_context(l), "dim-label");
+    if (bold) { PangoAttrList *a = pango_attr_list_new(); pango_attr_list_insert(a, pango_attr_weight_new(PANGO_WEIGHT_BOLD)); gtk_label_set_attributes(GTK_LABEL(l), a); pango_attr_list_unref(a); }
+    gtk_box_pack_start(GTK_BOX(box), l, FALSE, FALSE, 0);
+    return l;
+}
+static void wsep(GtkWidget *box) { gtk_box_pack_start(GTK_BOX(box), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL), FALSE, FALSE, 4); }
+static GtkWidget *wbutton(GtkWidget *box, const char *text, GCallback cb, const char *a, const char *b, const char *c) {
+    GtkWidget *bt = gtk_button_new_with_label(text);
+    g_object_set_data_full(G_OBJECT(bt), "a", g_strdup(a), g_free);
+    g_object_set_data_full(G_OBJECT(bt), "b", g_strdup(b), g_free);
+    g_object_set_data_full(G_OBJECT(bt), "c", g_strdup(c), g_free);
+    g_signal_connect(bt, "clicked", cb, NULL);
+    gtk_box_pack_start(GTK_BOX(box), bt, FALSE, FALSE, 0);
+    return bt;
+}
+static void on_wreq(GtkButton *bt, gpointer u) {
+    (void)u;
+    const char *a = g_object_get_data(G_OBJECT(bt), "a"), *b = g_object_get_data(G_OBJECT(bt), "b"), *c = g_object_get_data(G_OBJECT(bt), "c");
+    if (c) send_req("Could not change that", 3, a, b, c); else if (b) send_req("Could not change that", 2, a, b); else send_req(NULL, 1, a);
+}
+static void on_wsearch(GtkButton *b, gpointer u) { (void)b; (void)u; rescan(); }
+static void on_wcreate(GtkButton *b, gpointer u) { (void)b; (void)u; create_ap(); }
+static void on_wswitch_driver(GtkButton *b, gpointer u) { (void)b; on_switch_driver(NULL, u); }
+static gboolean on_wswitch(GtkSwitch *sw, gboolean on, gpointer u) {
+    (void)sw; (void)u;
+    if (building) return FALSE;
+    if (on) start_driver(); else send_req(NULL, 1, "QUIT");
+    return TRUE;                       /* the switch follows the driver, not the click */
+}
+static void on_wrow(GtkListBox *lb, GtkListBoxRow *row, gpointer u) {
+    (void)lb; (void)u;
+    network *n = g_object_get_data(G_OBJECT(row), "net");
+    if (n) { network c = *n; join(c.ssid, c.secure); }
+}
+
+static GtkWidget *net_row(const char *name, const char *right, int dim_right) {
+    GtkWidget *h = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_margin_start(h, 6); gtk_widget_set_margin_end(h, 6);
+    gtk_widget_set_margin_top(h, 5); gtk_widget_set_margin_bottom(h, 5);
+    GtkWidget *l = gtk_label_new(name); gtk_label_set_xalign(GTK_LABEL(l), 0);
+    gtk_label_set_ellipsize(GTK_LABEL(l), PANGO_ELLIPSIZE_END);
+    gtk_box_pack_start(GTK_BOX(h), l, TRUE, TRUE, 0);
+    GtkWidget *r = gtk_label_new(right);
+    if (dim_right) gtk_style_context_add_class(gtk_widget_get_style_context(r), "dim-label");
+    gtk_box_pack_end(GTK_BOX(h), r, FALSE, FALSE, 0);
+    return h;
+}
+
+static void window_refresh(void) {
+    if (!win || !gtk_widget_get_visible(win)) return;
+    int was = building; building = 1;
+    GList *old = gtk_container_get_children(GTK_CONTAINER(win_box));
+    for (GList *l = old; l; l = l->next) gtk_widget_destroy(l->data);
+    g_list_free(old);
+    GtkWidget *b = win_box;
+    char t[256], r[16];
+    int up = cur && cur->up;
+
+    GtkWidget *hd = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    wlabel(hd, "USB Wi-Fi", 0, 1);
+    GtkWidget *sw = gtk_switch_new();
+    gtk_switch_set_active(GTK_SWITCH(sw), up);
+    gtk_widget_set_sensitive(sw, up || attached);
+    g_signal_connect(sw, "state-set", G_CALLBACK(on_wswitch), NULL);
+    gtk_box_pack_end(GTK_BOX(hd), sw, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(b), hd, FALSE, FALSE, 0);
+
+    if (!up) {
+        wlabel(b, attached ? "Turn on to start the WUSB54G driver." : "The USB Wi-Fi adapter isn't connected.", 1, 0);
+        goto done;
+    }
+    if (si("proto") < APP_PROTO) wlabel(b, "The driver is older than this app: turn it off and on.", 1, 0);
+
+    if (ap_mode()) {
+        snprintf(t, sizeof t, "Access point \"%s\" · channel %s", sv("ap_ssid"), sv("ap_channel")); wlabel(b, t, 0, 0);
+        snprintf(t, sizeof t, "%s%s", *sv("uplink") ? "Sharing " : "No internet to share", sv("uplink")); wlabel(b, t, 1, 0);
+        wsep(b);
+        wlabel(b, "Connected Devices", 1, 1);
+        if (!cur->ncl) wlabel(b, "No devices yet", 1, 0);
+        for (int i = 0; i < cur->ncl; i++) {
+            client *c = &cur->cl[i];
+            GtkWidget *h = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+            snprintf(t, sizeof t, "%s  %s%s", *c->ip ? c->ip : c->mac, c->joined ? bars(c->signal) : "joining…", c->limit ? "  (limited)" : "");
+            GtkWidget *l = wlabel(h, t, 0, 0); gtk_widget_set_tooltip_text(l, c->mac);
+            GtkWidget *bl = gtk_button_new_with_label("Block");
+            g_object_set_data_full(G_OBJECT(bl), "a", g_strdup("BLOCK"), g_free); g_object_set_data_full(G_OBJECT(bl), "b", g_strdup(c->mac), g_free); g_object_set_data_full(G_OBJECT(bl), "c", g_strdup("1"), g_free);
+            g_signal_connect(bl, "clicked", G_CALLBACK(on_wreq), NULL);
+            GtkWidget *k = gtk_button_new_with_label("Disconnect");
+            g_object_set_data_full(G_OBJECT(k), "a", g_strdup("KICK"), g_free); g_object_set_data_full(G_OBJECT(k), "b", g_strdup(c->mac), g_free);
+            g_signal_connect(k, "clicked", G_CALLBACK(on_wreq), NULL);
+            gtk_widget_set_sensitive(bl, is_admin()); gtk_widget_set_sensitive(k, is_admin());
+            gtk_box_pack_end(GTK_BOX(h), bl, FALSE, FALSE, 0); gtk_box_pack_end(GTK_BOX(h), k, FALSE, FALSE, 0);
+            gtk_box_pack_start(GTK_BOX(b), h, FALSE, FALSE, 0);
+        }
+        wlabel(b, "Speed limits, blocked devices and the internet source are in the tray menu.", 1, 0);
+        wsep(b);
+        gtk_widget_set_sensitive(wbutton(b, "Stop Access Point", G_CALLBACK(on_wreq), "AP_STOP", NULL, NULL), is_admin());
+        goto done;
+    }
+
+    if (kernel_mode()) wlabel(b, "Run by the Linux kernel driver: speed options and the access point need the USB Wi-Fi driver.", 1, 0);
+    const char *state = sv("state");
+    if (connected()) {
+        snprintf(t, sizeof t, "Connected to %s", sv("ssid")); wlabel(b, t, 0, 0);
+        snprintf(t, sizeof t, "%s%s%s", si("rate") ? rate_text(si("rate"), r, sizeof r) : "", si("rate") && *sv("ip") ? " · " : "", sv("ip"));
+        if (*t) wlabel(b, t, 1, 0);
+        wbutton(b, "Disconnect", G_CALLBACK(on_wreq), "DISCONNECT", NULL, NULL);
+    } else if (!strcmp(state, "connecting")) {
+        snprintf(t, sizeof t, "Connecting to %s…", sv("ssid")); wlabel(b, t, 0, 0);
+        wbutton(b, "Cancel", G_CALLBACK(on_wreq), "DISCONNECT", NULL, NULL);
+    } else {
+        wlabel(b, "Not connected", 1, 0);
+        if (*sv("error")) wlabel(b, sv("error"), 1, 0);
+    }
+    wsep(b);
+    GtkWidget *nh = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    wlabel(nh, "Networks", 1, 1);
+    GtkWidget *se = gtk_button_new_with_label(scanning ? "Searching…" : "Search Again");
+    gtk_widget_set_sensitive(se, !scanning);
+    g_signal_connect(se, "clicked", G_CALLBACK(on_wsearch), NULL);
+    gtk_box_pack_end(GTK_BOX(nh), se, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(b), nh, FALSE, FALSE, 0);
+    if (!nnets) wlabel(b, scanning ? "Searching…" : "No networks found", 1, 0);
+    else {
+        GtkWidget *lb = gtk_list_box_new();
+        gtk_list_box_set_activate_on_single_click(GTK_LIST_BOX(lb), TRUE);
+        g_signal_connect(lb, "row-activated", G_CALLBACK(on_wrow), NULL);
+        for (int i = 0; i < nnets; i++) {
+            int here = connected() && !strcmp(nets[i].ssid, sv("ssid"));
+            snprintf(t, sizeof t, "%s%s%s", here ? "connected · " : "", nets[i].secure ? "secured  " : "", bars(nets[i].signal));
+            GtkWidget *row = gtk_list_box_row_new();
+            gtk_container_add(GTK_CONTAINER(row), net_row(nets[i].ssid, t, 1));
+            g_object_set_data(G_OBJECT(row), "net", &nets[i]);
+            gtk_list_box_insert(GTK_LIST_BOX(lb), row, -1);
+        }
+        gtk_box_pack_start(GTK_BOX(b), lb, FALSE, FALSE, 0);
+    }
+    if (!kernel_mode()) {
+        wsep(b);
+        gtk_widget_set_sensitive(wbutton(b, "Create Access Point…", G_CALLBACK(on_wcreate), NULL, NULL, NULL), is_admin());
+    }
+
+done:
+    if (up && (kernel_mode() || kernel_driver_present())) {
+        GtkWidget *d = wbutton(b, kernel_mode() ? "Use the USB Wi-Fi Driver" : "Use the Linux Kernel Driver", G_CALLBACK(on_wswitch_driver), NULL, NULL, NULL);
+        gtk_button_set_relief(GTK_BUTTON(d), GTK_RELIEF_NONE);
+    }
+    gtk_widget_show_all(win_box);
+    gtk_window_resize(GTK_WINDOW(win), 340, 1);       /* shrink to fit when the list gets shorter */
+    building = was;
+}
+
+static void on_open_window(GtkMenuItem *i, gpointer u) {
+    (void)i; (void)u;
+    if (!win) {
+        win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+        gtk_window_set_title(GTK_WINDOW(win), "USB Wi-Fi");
+        gtk_window_set_icon_name(GTK_WINDOW(win), "network-wireless");
+        gtk_window_set_resizable(GTK_WINDOW(win), FALSE);
+        gtk_widget_set_size_request(win, 340, -1);
+        g_signal_connect(win, "delete-event", G_CALLBACK(gtk_widget_hide_on_delete), NULL);
+        win_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+        gtk_container_set_border_width(GTK_CONTAINER(win_box), 14);
+        gtk_container_add(GTK_CONTAINER(win), win_box);
+    }
+    gtk_widget_show(win);
+    window_refresh();
+    gtk_window_present(GTK_WINDOW(win));
+    if (cur && cur->up && !connected() && !ap_mode()) rescan();
 }
 
 int main(int argc, char **argv) {

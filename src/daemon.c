@@ -756,7 +756,10 @@ int main(int argc, char **argv) {
 
         if (wlan_now_ms() - last_ctl > 1000) { last_ctl = wlan_now_ms(); apply_controls(); }
         if (link_up && wlan_now_ms() - last_stat > 10000) {
-            printf("[stats] signal %d dBm, rate %g Mb/s, TX retried %d%%, R17 0x%02x, %lu frames in, %lu frames out; lost: %lu ring, %lu crc, %lu dup, %lu mic, %lu replay\n", L.rssi, L.data_rate / 2.0, tx_retry_pct, D.r17, rx_frames, tx_frames,
+            char retry_str[16];
+            if (tx_retry_pct < 0) snprintf(retry_str, sizeof retry_str, "n/a");
+            else snprintf(retry_str, sizeof retry_str, "%d%%", tx_retry_pct);
+            printf("[stats] signal %d dBm, rate %g Mb/s, TX retried %s, R17 0x%02x, %lu frames in, %lu frames out; lost: %lu ring, %lu crc, %lu dup, %lu mic, %lu replay\n", L.rssi, L.data_rate / 2.0, retry_str, D.r17, rx_frames, tx_frames,
                    rt_rx_dropped(&D), L.rx_crc, L.rx_dup, L.rx_mic, L.rx_replay);
             last_stat = wlan_now_ms();
         }
