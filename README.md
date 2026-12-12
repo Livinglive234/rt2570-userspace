@@ -10,22 +10,30 @@ interface.
 
 ## Status
 
+**macOS works. Linux and Windows are incomplete.**
+
+| Platform | State |
+|---|---|
+| macOS | Working: station mode, WPA2, speed options, access point with sharing (access point not yet tested on hardware), menu bar app |
+| Linux | **Incomplete.** Compiles in theory, never built or run on Linux. If the kernel's `rt2500usb` driver has the adapter (it normally loads for `13b1:000d`), `rt2570d` leaves it alone and acts as a front end to NetworkManager for status, scan, connect and disconnect; with `RT2570_USERSPACE=1`, or without the kernel driver, it drives the chip itself through a TAP interface. No GUI yet. |
+| Windows | **Incomplete.** Only the tray app (`windows/tray.c`, uncompiled). The driver itself isn't ported: it needs a libusb-win32 backend for Windows 2000, threading without condition variables, and TAP-Windows. |
+
 | Feature | macOS | Linux | Windows |
 |---|---|---|---|
-| Chip/radio init, scanning (passive + active) | ✅ | untested | — |
-| Open-system auth + association | ✅ | untested | — |
-| WPA2-PSK (CCMP) 4-way + group-key handshakes, software CCMP | ✅ | untested | — |
-| Hardware auto-ACK (see notes) | ✅ | untested | — |
-| OS network interface | ✅ `feth` pair + BPF | TAP (written, untested) | planned (TAP-Windows / Wintun) |
-| TX rates 1–54 Mb/s, signal-based rate choice | ✅ | untested | — |
-| Async (queued) USB I/O | ✅ | untested | — |
+| Chip/radio init, scanning | ✅ | untested | — |
+| Open and WPA2-PSK (CCMP) association, group rekeys | ✅ | untested | — |
+| OS network interface | ✅ `feth` pair + BPF | TAP, untested | — |
+| TX rates 1–54 Mb/s, adaptive rate, short preamble, hardware CCMP | ✅ | untested | — |
+| Access point: WPA2, DHCP, NAT, device controls | built, untested | untested | — |
+| Kernel-driver front end | n/a | written, untested | — |
+| GUI | ✅ menu bar app | — | tray app, uncompiled |
 
-Measured on macOS: DHCP, DNS, ping and HTTP through the interface; up to roughly 9 Mb/s
-of local UDP transmit at 54 Mb/s, varying a lot with the radio environment.
+Measured on macOS: DHCP, DNS, ping and HTTP through the interface; downloads around
+1.1 MB/s and uploads around 1.2 MB/s at 54 Mb/s close to the router.
 
-Not done yet: Windows build (libusb-win32 backend for Windows 2000), WPA3/PMF, power
-saving, false-CCA-based receive-gain tuning, a System Settings entry on macOS (needs a
-DriverKit network extension), running as a system service.
+Not done yet: everything marked incomplete above, WPA3/PMF, false-CCA-based receive-gain
+tuning, a System Settings entry on macOS (needs a DriverKit network extension), running as
+a system service.
 
 ## Build
 
@@ -130,6 +138,7 @@ src/ap.[ch]       802.11 access point: beacons, clients, WPA2 authenticator, pow
 src/dhcpd.[ch]    DHCP server for access point clients
 src/crypto.[ch]   SHA-1, HMAC, PBKDF2, 802.11 PRF, AES-128, key wrap/unwrap, CCM
 src/netif.[ch]    OS interface: macOS feth+BPF, Linux TAP; NAT for access point mode
+src/kernel.[ch]   Linux: front end to NetworkManager when the kernel rt2500usb driver has the adapter
 src/daemon.c      rt2570d
 src/scan.c, src/join.c, src/main.c   test tools
 vm/               scripts for capturing the Linux driver's USB traffic in a VM

@@ -29,11 +29,15 @@
  *   IFACES                     -> iface<TAB>name<TAB>ipv4 lines (possible internet sources)
  *   AP_UPLINK<TAB>name         -> OK  (share this interface; empty = the default route; saved)
  *   QUIT                       -> OK, then the daemon disconnects and exits
+ * On Linux, if the kernel's rt2500usb driver already runs the adapter, rt2570d leaves it
+ * alone and answers STATUS/SCAN/CONNECT/DISCONNECT through NetworkManager (src/kernel.c);
+ * RT2570_USERSPACE=1 makes it unbind the kernel driver and drive the chip itself.
  * The port only listens on loopback, so any local user can control the adapter. */
 #include "rt2570.h"
 #include "wlan.h"
 #include "ap.h"
 #include "dhcpd.h"
+#include "kernel.h"
 #include "netif.h"
 #include "crypto.h"
 #include "passphrase.h"
@@ -53,6 +57,7 @@
 #include <net/if.h>
 
 #define CTL_PORT 47570
+#define CTL_PROTO 2      /* bump when requests are added; the app asks for a restart if older */
 #ifdef __APPLE__
 #define STATE_DIR "/Library/Application Support/rt2570d"
 #else
@@ -76,13 +81,13 @@ static int rate_override, txpower_req = -1, fixed_rate;
 static wlan_bss nets[64]; static int nnets;
 static char state[16] = "idle", last_error[128];
 static int opt_adaptive, opt_shortpre, opt_hwcrypt, req_reconnect;
-static int tx_retry_pct = -1;
+static int tx_retry_pct = -1;                 /* last second's retried+failed share of TX */
 /* access point mode */
 static ap_t A; static dhcpd DH;
-static volatile int ap_mode;
-static volatile long last_uplink_check;                  /* AP running (owns the radio) */
+static volatile int ap_mode;                  /* AP running (owns the radio) */
+static volatile long last_uplink_check;       /* 0 = re-pick the shared interface now */
 static int req_ap_start, req_ap_stop;
-static char ap_ssid[33], uplink[32], uplink_choice[32]; static uint8_t ap_pmk[32]; static int ap_rsn, ap_ch = 6;                 /* last second's retried+failed share of TX */
+static char ap_ssid[33], uplink[32], uplink_choice[32]; static uint8_t ap_pmk[32]; static int ap_rsn, ap_ch = 6;
 
 static void save_options(void) {
     mkdir(STATE_DIR, 0700);
@@ -232,7 +237,7 @@ static void save_devices(void) {
     if (!f) return;
     for (int i = 0; i < AP_MAX_POLICY; i++) if (A.pol[i].used) {
         const uint8_t *m = A.pol[i].mac;
-        fprintf(f, "%02x:%02x:%02x:%02x:%02x:%02x %d %d\n", m[0], m[1], m[2], m[3], m[4], m[5], A.pol[i].blocked, A.pol[i].limit_kbps);
+        fprintf(f, MACF " %d %d\n", MACA(m), A.pol[i].blocked, A.pol[i].limit_kbps);
     }
     fclose(f);
 }
@@ -268,21 +273,12 @@ static void pick_uplink(char *out, int n) {
 }
 
 /* ---------- control server ---------- */
-static void sendf(int fd, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
-static void sendf(int fd, const char *fmt, ...) {
+void sendf(int fd, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+void sendf(int fd, const char *fmt, ...) {
     char b[512]; va_list ap; va_start(ap, fmt); int n = vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
     if (n > 0) (void)!write(fd, b, n < (int)sizeof b ? (size_t)n : sizeof b - 1);
 }
 
-static void if_ip(char *out, size_t n) {
-    struct ifaddrs *ia, *p; out[0] = 0;
-    if (getifaddrs(&ia)) return;
-    for (p = ia; p; p = p->ifa_next)
-        if (p->ifa_addr && p->ifa_addr->sa_family == AF_INET && !strcmp(p->ifa_name, N.name)) {
-            inet_ntop(AF_INET, &((struct sockaddr_in *)p->ifa_addr)->sin_addr, out, (socklen_t)n); break;
-        }
-    freeifaddrs(ia);
-}
 
 static void handle_client(int fd) {
     char req[256]; int n = 0;
@@ -297,9 +293,9 @@ static void handle_client(int fd) {
     if (arg1) { *arg1++ = 0; arg2 = strchr(arg1, '\t'); if (arg2) *arg2++ = 0; }
 
     if (!strcmp(req, "STATUS")) {
-        char ip[64]; if_ip(ip, sizeof ip);
+        char ip[64]; iface_ipv4(N.name, ip, sizeof ip);
         pthread_mutex_lock(&mu);
-        sendf(fd, "state\t%s\nssid\t%s\nmode\t%s\n", state, want_up ? L.ssid : "", ap_mode ? "ap" : "station");
+        sendf(fd, "proto\t%d\nstate\t%s\nssid\t%s\nmode\t%s\n", CTL_PROTO, state, want_up ? L.ssid : "", ap_mode ? "ap" : "station");
         if (ap_mode)
             sendf(fd, "ap_ssid\t%s\nap_channel\t%d\nap_secure\t%d\nap_clients\t%d\nuplink\t%s\n",
                   A.ssid, A.ch, A.rsn, ap_clients(&A), uplink);
@@ -392,12 +388,12 @@ static void handle_client(int fd) {
                 char ip[20]; dhcpd_ip_of(&DH, A.sta[i].mac, ip, sizeof ip);
                 const uint8_t *m = A.sta[i].mac;
                 ap_policy *pp = ap_policy_of(&A, m);
-                sendf(fd, "client\t%02x:%02x:%02x:%02x:%02x:%02x\t%d\t%s\t%d\t%d\n", m[0], m[1], m[2], m[3], m[4], m[5],
+                sendf(fd, "client\t" MACF "\t%d\t%s\t%d\t%d\n", MACA(m),
                       A.sta[i].rssi, ip, A.sta[i].state == 3, pp ? pp->limit_kbps : 0);
             }
         for (int i = 0; i < AP_MAX_POLICY; i++) if (A.pol[i].used && A.pol[i].blocked) {
             const uint8_t *m = A.pol[i].mac;
-            sendf(fd, "blocked\t%02x:%02x:%02x:%02x:%02x:%02x\t%d\n", m[0], m[1], m[2], m[3], m[4], m[5], A.pol[i].limit_kbps);
+            sendf(fd, "blocked\t" MACF "\t%d\n", MACA(m), A.pol[i].limit_kbps);
         }
         pthread_mutex_unlock(&mu);
         sendf(fd, "END\n");
@@ -528,6 +524,15 @@ int main(int argc, char **argv) {
     int ls = control_listen();
     if (ls < 0) { fprintf(stderr, "control port %d busy: is another rt2570d running?\n", CTL_PORT); return 1; }
 
+    char kif[32];
+    if (!getenv("RT2570_USERSPACE") && kernel_iface(kif, sizeof kif) == 0) {
+        /* Linux already drives the adapter: be a front end for it instead of taking it over */
+        signal(SIGINT, on_signal); signal(SIGTERM, on_signal);
+        kernel_mode_run(ls, kif, &running);
+        close(ls);
+        return 0;
+    }
+
     int r = rt_open(&D);
     if (r) { fprintf(stderr, "adapter not found or busy (%d)\n", r); return 1; }
     L.d = &D;
@@ -575,10 +580,8 @@ int main(int argc, char **argv) {
             want_up = 0; set_error("");
             ap_start(&A);
             dhcpd_load_dns(&DH);
-            if (netif_share_start(&N, uplink, sizeof uplink)) set_error("could not set up internet sharing");
-            { char u[32]; pick_uplink(u, sizeof u);          /* user's chosen source, if any */
-              if (strcmp(u, uplink)) { snprintf(uplink, sizeof uplink, "%s", u); netif_share_uplink(&N, uplink); } }
-            printf("Sharing %s with access point clients\n", uplink[0] ? uplink : "nothing (no other internet connection)");
+            if (netif_share_start(&N)) set_error("could not set up internet sharing");
+            uplink[0] = 0; last_uplink_check = 0;      /* the periodic check below picks and applies the source */
             ap_mode = 1; save_ap(); set_state("ap"); rt_set_led(&D, 1);
             continue;
         }
@@ -590,19 +593,19 @@ int main(int argc, char **argv) {
                 if (rl > 0) ap_send_eth(&A, reply, rl);
                 else { netif_write(&N, eth, len); rx_frames++; }
             } else if (r == -1) { fprintf(stderr, "USB error: adapter unplugged?\n"); set_error("adapter unplugged"); break; }
-            if (wlan_now_ms() - last_uplink_check > 5000) {   /* follow the chosen / host's internet connection */
-                last_uplink_check = wlan_now_ms();
+            if (!last_uplink_check || wlan_now_ms() - last_uplink_check > 5000) {   /* follow the chosen / host's internet connection */
                 pthread_mutex_lock(&mu); A.rate_override = rate_override; pthread_mutex_unlock(&mu);
                 char u[32]; pick_uplink(u, sizeof u);
-                if (strcmp(u, uplink)) {
-                    printf("Internet connection now %s\n", u[0] ? u : "none");
+                if (strcmp(u, uplink) || !last_uplink_check) {
+                    printf("Sharing %s with access point clients\n", u[0] ? u : "nothing (no internet connection)");
                     snprintf(uplink, sizeof uplink, "%s", u); netif_share_uplink(&N, uplink);
                     dhcpd_load_dns(&DH);
                 }
+                last_uplink_check = wlan_now_ms();
             }
             if (wlan_now_ms() - last_stat > 30000) {
-                printf("[ap] %d clients, %lu frames in, %lu out; lost: %lu dup, %lu mic, %lu replay\n",
-                       ap_clients(&A), rx_frames, tx_frames, A.rx_dup, A.rx_mic, A.rx_replay);
+                printf("[ap] %d clients, %lu frames in, %lu out; lost: %lu dup, %lu mic, %lu replay, %lu over speed limits\n",
+                       ap_clients(&A), rx_frames, tx_frames, A.rx_dup, A.rx_mic, A.rx_replay, A.rate_drops);
                 last_stat = wlan_now_ms();
             }
             continue;

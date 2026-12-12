@@ -17,20 +17,8 @@ static void unlock(void) { pthread_mutex_unlock(&mu); }
 #endif
 
 #define LOG(...) do { if (a->verbose) { printf(__VA_ARGS__); fflush(stdout); } } while (0)
-#define MACF "%02x:%02x:%02x:%02x:%02x:%02x"
-#define MACA(m) (m)[0], (m)[1], (m)[2], (m)[3], (m)[4], (m)[5]
-
-static const uint8_t LLC_EAPOL[8] = {0xaa,0xaa,0x03,0x00,0x00,0x00,0x88,0x8e};
-static const uint8_t RSN_IE[] = { 48, 20, 1, 0,
-    0x00,0x0f,0xac,4, 1,0, 0x00,0x0f,0xac,4, 1,0, 0x00,0x0f,0xac,2, 0,0 };
 static const uint8_t BCAST[6] = {0xff,0xff,0xff,0xff,0xff,0xff};
 
-#define EK_PAIRWISE 0x0008
-#define EK_INSTALL  0x0040
-#define EK_ACK      0x0080
-#define EK_MIC      0x0100
-#define EK_SECURE   0x0200
-#define EK_ENCDATA  0x1000
 
 #define BEACON_MS 102                  /* 100 TU */
 #define IDLE_MS   300000               /* drop clients silent for 5 minutes */
@@ -49,18 +37,21 @@ static int rate_for(ap_t *a, ap_sta *s) {
            s->rssi >= -80 ? RATE_11M : s->rssi >= -85 ? RATE_5M5 : RATE_1M;
 }
 
+static const uint8_t RATES_IES[] = {1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24,   /* 1-11 basic, 6-18 */
+                                    50, 4, 0x30, 0x48, 0x60, 0x6c};                       /* 24-54 */
+static uint16_t cap_info(ap_t *a) { return 0x0001 | 0x0020 | (a->rsn ? 0x0010 : 0); }  /* ESS, short preamble ok, privacy */
+
 /* ---------- beacon / probe response body (after the 24-byte header) ---------- */
 static int bss_body(ap_t *a, uint8_t *b, int beacon) {
     int n = 0;
     uint64_t ts = (uint64_t)(wlan_now_ms() - a->start_ms) * 1000;
     for (int i = 0; i < 8; i++) b[n++] = (uint8_t)(ts >> (8 * i));
     b[n++] = 100; b[n++] = 0;                                   /* beacon interval, TU */
-    uint16_t cap = 0x0001 | 0x0020 | (a->rsn ? 0x0010 : 0);     /* ESS, short preamble allowed, privacy */
+    uint16_t cap = cap_info(a);
     b[n++] = (uint8_t)cap; b[n++] = cap >> 8;
     size_t sl = strlen(a->ssid);
     b[n++] = 0; b[n++] = (uint8_t)sl; memcpy(b + n, a->ssid, sl); n += (int)sl;
-    static const uint8_t rates[] = {1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24};
-    memcpy(b + n, rates, sizeof rates); n += sizeof rates;
+    memcpy(b + n, RATES_IES, 10); n += 10;                      /* supported rates */
     b[n++] = 3; b[n++] = 1; b[n++] = (uint8_t)a->ch;
     if (beacon) {                                               /* TIM: DTIM every beacon */
         uint8_t bm[2] = {0, 0};
@@ -70,8 +61,7 @@ static int bss_body(ap_t *a, uint8_t *b, int beacon) {
         b[n++] = a->mcq_n ? 1 : 0; b[n++] = bm[0]; b[n++] = bm[1];
     }
     b[n++] = 42; b[n++] = 1; b[n++] = 0;                        /* ERP: no protection */
-    static const uint8_t xrates[] = {50, 4, 0x30, 0x48, 0x60, 0x6c};
-    memcpy(b + n, xrates, sizeof xrates); n += sizeof xrates;
+    memcpy(b + n, RATES_IES + 10, 6); n += 6;                   /* extended rates */
     if (a->rsn) { memcpy(b + n, RSN_IE, sizeof RSN_IE); n += sizeof RSN_IE; }
     return n;
 }
@@ -139,20 +129,6 @@ static int within_limit(ap_t *a, const uint8_t *mac, int bytes, int up) {
     return 1;
 }
 
-/* ---------- CCMP ---------- */
-/* f holds the 802.11 header (hlen bytes); writes CCMP header, ciphertext and MIC. Returns frame length. */
-static int seal(uint8_t *f, int hlen, const uint8_t *pl, int plen, const uint8_t key[16], uint64_t pn, int keyid) {
-    uint8_t *c = f + hlen, nonce[13], aad[22];
-    c[0] = (uint8_t)pn; c[1] = (uint8_t)(pn >> 8); c[2] = 0; c[3] = (uint8_t)(0x20 | keyid << 6);
-    for (int i = 0; i < 4; i++) c[4 + i] = (uint8_t)(pn >> (16 + 8 * i));
-    nonce[0] = 0; memcpy(nonce + 1, f + 10, 6);
-    for (int i = 0; i < 6; i++) nonce[7 + i] = (uint8_t)(pn >> (8 * (5 - i)));
-    aad[0] = f[0] & 0x8f; aad[1] = (uint8_t)((f[1] & ~0x38) | 0x40);
-    memcpy(aad + 2, f + 4, 18); aad[20] = f[22] & 0x0f; aad[21] = 0;
-    ccm_encrypt(key, nonce, aad, 22, pl, plen, c + 8, c + 8 + plen);
-    return hlen + 8 + plen + 8;
-}
-
 /* ---------- EAPOL (authenticator side) ---------- */
 static int key_msg(uint8_t *e, uint16_t info, ap_sta *s, const uint8_t *nonce, const uint8_t *rsc,
                    const uint8_t *data, int dlen, const uint8_t *kck) {
@@ -203,14 +179,6 @@ static void send_m3(ap_t *a, ap_sta *s) {
     memset(kd, 0, sizeof kd);
 }
 
-static int check_mic(uint8_t *e, int len, const uint8_t *kck) {
-    uint8_t got[16], mic[20];
-    memcpy(got, e + 81, 16); memset(e + 81, 0, 16);
-    hmac_sha1(kck, 16, e, len, mic);
-    memcpy(e + 81, got, 16);
-    return memcmp(got, mic, 16) ? -1 : 0;
-}
-
 static void on_eapol(ap_t *a, ap_sta *s, uint8_t *e, int len) {
     if (len < 99) return;
     int elen = 4 + (e[2] << 8 | e[3]);
@@ -225,11 +193,11 @@ static void on_eapol(ap_t *a, ap_sta *s, uint8_t *e, int len) {
         c = memcmp(s->anonce, e + 17, 32) < 0;
         memcpy(data + 12, c ? s->anonce : e + 17, 32); memcpy(data + 44, c ? e + 17 : s->anonce, 32);
         prf_sha1(a->pmk, 32, "Pairwise key expansion", data, 76, ptk, 48);
-        if (check_mic(e, elen, ptk)) { LOG("Client " MACF ": wrong password\n", MACA(s->mac)); deauth(a, s->mac, 15); drop_sta(a, s, "wrong password"); return; }
+        if (wlan_verify_mic(e, elen, ptk)) { LOG("Client " MACF ": wrong password\n", MACA(s->mac)); deauth(a, s->mac, 15); drop_sta(a, s, "wrong password"); return; }
         memcpy(s->ptk, ptk, 48); memset(ptk, 0, sizeof ptk);
         s->hs_tries = 1; send_m3(a, s);
     } else if (s->hs_step == 3) {                               /* message 4 */
-        if (check_mic(e, elen, s->ptk)) return;
+        if (wlan_verify_mic(e, elen, s->ptk)) return;
         s->hs_step = 0; s->state = 3; s->tx_pn = 1; s->rx_pn = 0;
         LOG("Client " MACF " connected (WPA2)\n", MACA(s->mac));
     }
@@ -281,16 +249,15 @@ static void on_mgmt(ap_t *a, const uint8_t *g, int flen, int rssi) {
             if (ie[0] == 0) ssid_ok = ie[1] == strlen(a->ssid) && !memcmp(ie + 2, a->ssid, ie[1]);
             if (ie[0] == 1 || ie[0] == 50)
                 for (int i = 0; i < ie[1]; i++) { uint8_t r = ie[2 + i] & 0x7f; if (r != 2 && r != 4 && r != 11 && r != 22) ofdm = 1; }
-            if (ie[0] == 48 && ie[1] >= 20 && !memcmp(ie + 2, RSN_IE + 2, 18)) rsn = 1;
+            if (ie[0] == 48 && ie[1] >= 20 && !memcmp(ie + 2, RSN_IE + 2, sizeof RSN_IE - 4)) rsn = 1;
             ie += 2 + ie[1];
         }
         uint16_t status = !ssid_ok ? 1 : (a->rsn && !rsn) ? 43 : 0;   /* 43: invalid AKMP/cipher */
         uint8_t b[64]; int n = 0;
-        uint16_t cap = 0x0001 | 0x0020 | (a->rsn ? 0x0010 : 0);
+        uint16_t cap = cap_info(a);
         b[n++] = (uint8_t)cap; b[n++] = cap >> 8; b[n++] = (uint8_t)status; b[n++] = 0;
         b[n++] = (uint8_t)s->aid; b[n++] = 0xc0;
-        static const uint8_t rates[] = {1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24, 50, 4, 0x30, 0x48, 0x60, 0x6c};
-        memcpy(b + n, rates, sizeof rates); n += sizeof rates;
+        memcpy(b + n, RATES_IES, sizeof RATES_IES); n += sizeof RATES_IES;
         send_mgmt(a, st == 0x20 ? 0x30 : 0x10, sa, b, n);
         if (status) { drop_sta(a, s, "association refused"); return; }
         s->ofdm = ofdm; s->state = 2; s->ps = 0; s->psq_n = 0;
@@ -303,7 +270,7 @@ static void on_mgmt(ap_t *a, const uint8_t *g, int flen, int rssi) {
 }
 
 /* ---------- power save ---------- */
-static void tx_now(ap_t *a, ap_sta *s, const uint8_t *f, int n) { rt_send(a->d, f, n, rate_for(a, s), 1); s->tx_bytes += n; }
+static void tx_now(ap_t *a, ap_sta *s, const uint8_t *f, int n) { rt_send(a->d, f, n, rate_for(a, s), 1); }
 
 static void ps_flush(ap_t *a, ap_sta *s) {
     for (int i = 0; i < s->psq_n; i++) tx_now(a, s, s->psq[i].f, s->psq[i].len);
@@ -339,7 +306,7 @@ static void send_data(ap_t *a, const uint8_t *da, const uint8_t *sa, const uint8
     if (group && !ap_clients(a)) return;
     hdr(f, 0x08, 0x02 | (a->rsn ? 0x40 : 0), da, a->d->mac, sa);
     int n;
-    if (a->rsn) n = seal(f, 24, pl, plen, group ? a->gtk : s->ptk + 32, group ? a->gtk_pn++ : s->tx_pn++, group ? a->gtkid : 0);
+    if (a->rsn) n = wlan_ccmp_seal(f, 24, pl, plen, group ? a->gtk : s->ptk + 32, group ? a->gtk_pn++ : s->tx_pn++, group ? a->gtkid : 0);
     else { memcpy(f + 24, pl, plen); n = 24 + plen; }
     if (group) tx_group(a, f, n); else tx_unicast(a, s, f, n);
 }
@@ -374,15 +341,19 @@ void ap_limit(ap_t *a, const uint8_t mac[6], int kbps) {
 }
 ap_policy *ap_policy_of(ap_t *a, const uint8_t mac[6]) { return pol(a, mac, 0); }
 
-int ap_start(ap_t *a) {
-    lock();
+static void reset_clients(ap_t *a) {
     for (int i = 0; i < AP_MAX_STA; i++) { free(a->sta[i].psq); memset(&a->sta[i], 0, sizeof a->sta[i]); }
     free(a->mcq); a->mcq = NULL; a->mcq_n = 0;
+}
+
+int ap_start(ap_t *a) {
+    lock();
+    reset_clients(a);
     rt_set_keys(a->d, NULL, NULL, 0);
     a->d->short_pre = 0;
     rt_set_channel(a->d, a->ch);
     rt_rx_enable(a->d, 0);
-    rt_config_ap(a->d, 1, 0);
+    rt_config_ap(a->d, 1);
     if (a->rsn) { wlan_rand(a->gtk, 16); a->gtkid = 1; a->gtk_pn = 1; }
     a->start_ms = wlan_now_ms(); a->next_beacon = a->start_ms;
     a->rx_mic = a->rx_replay = a->rx_dup = 0;
@@ -394,10 +365,9 @@ int ap_start(ap_t *a) {
 void ap_stop(ap_t *a) {
     lock();
     deauth(a, BCAST, 3);
-    for (int i = 0; i < AP_MAX_STA; i++) { free(a->sta[i].psq); memset(&a->sta[i], 0, sizeof a->sta[i]); }
-    free(a->mcq); a->mcq = NULL; a->mcq_n = 0;
+    reset_clients(a);
     memset(a->gtk, 0, sizeof a->gtk);
-    rt_config_ap(a->d, 0, 0);
+    rt_config_ap(a->d, 0);
     unlock();
 }
 
@@ -473,7 +443,6 @@ int ap_poll(ap_t *a, uint8_t *eth, int *len, unsigned timeout_ms) {
         if (plen < 8 || memcmp(body, "\xaa\xaa\x03\x00\x00", 5) || (body[5] != 0x00 && body[5] != 0xf8) ||
             (body[6] == 0x88 && body[7] == 0x8e) || plen - 6 + 12 > 1518) { unlock(); continue; }
         if (!within_limit(a, s->mac, plen, 1)) { unlock(); continue; }
-        s->rx_bytes += plen;
         const uint8_t *da = g + 16, *sa = g + 10;
         ap_sta *peer = (da[0] & 1) ? NULL : find(a, da);
         if (da[0] & 1) send_data(a, da, sa, body, plen);       /* broadcasts also go to the other clients */

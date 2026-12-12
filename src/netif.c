@@ -90,17 +90,14 @@ static void uplink_name(char *out, int n) {
     if (p) { if (fgets(out, n, p)) out[strcspn(out, "\n")] = 0; pclose(p); }
 }
 
-int netif_share_start(netif *n, char *uplink, int ulen) {
+int netif_share_start(netif *n) {
     char cmd[256];
     snprintf(cmd, sizeof cmd, "ipconfig set %s MANUAL 192.168.230.1 255.255.255.0", n->name);
     if (sh(cmd)) return -1;
     sleep(1);                                          /* let configd drop the old DHCP default route */
-    uplink_name(uplink, ulen);
-    if (!strcmp(uplink, n->name)) uplink[0] = 0;
     FILE *p = popen("sysctl -n net.inet.ip.forwarding", "r");
     if (p) { char v[8] = ""; if (fgets(v, sizeof v, p) && fwd_was < 0) fwd_was = atoi(v); pclose(p); }
-    sh("sysctl -qw net.inet.ip.forwarding=1 >/dev/null");
-    return netif_share_uplink(n, uplink);
+    return sh("sysctl -qw net.inet.ip.forwarding=1 >/dev/null") ? -1 : 0;
 }
 
 int netif_share_uplink(netif *n, const char *uplink) {
@@ -197,27 +194,24 @@ void netif_current_uplink(netif *n, char *out, int len) {
 }
 int netif_share_uplink(netif *n, const char *uplink) {
     (void)n; char cmd[256];
-    if (!uplink[0]) system("ip rule del from 192.168.230.0/24 table 230 2>/dev/null; ip route flush table 230 2>/dev/null");
+    system("ip rule del from 192.168.230.0/24 table 230 2>/dev/null; ip route flush table 230 2>/dev/null");
     if (lin_uplink[0]) { snprintf(cmd, sizeof cmd, "iptables -t nat -D POSTROUTING -s 192.168.230.0/24 -o %s -j MASQUERADE 2>/dev/null", lin_uplink); system(cmd); }
     snprintf(lin_uplink, sizeof lin_uplink, "%s", uplink);
     if (!uplink[0]) return 0;
     snprintf(cmd, sizeof cmd, "iptables -t nat -A POSTROUTING -s 192.168.230.0/24 -o %s -j MASQUERADE", uplink);
     if (system(cmd)) return -1;
     /* clients' traffic leaves through this interface even if it isn't the default route */
-    system("ip rule del from 192.168.230.0/24 table 230 2>/dev/null; ip route flush table 230 2>/dev/null");
     snprintf(cmd, sizeof cmd, "gw=$(ip route show default dev %s | awk '{print $3; exit}'); "
              "ip route add default ${gw:+via $gw} dev %s table 230 && ip route add 192.168.230.0/24 dev %s table 230 && "
              "ip rule add from 192.168.230.0/24 table 230", uplink, uplink, n->name);
     system(cmd);
     return 0;
 }
-int netif_share_start(netif *n, char *uplink, int ulen) {
+int netif_share_start(netif *n) {
     char cmd[200];
     snprintf(cmd, sizeof cmd, "ip addr flush dev %s && ip addr add 192.168.230.1/24 dev %s", n->name, n->name);
     if (system(cmd)) return -1;
-    system("sysctl -qw net.ipv4.ip_forward=1");
-    netif_current_uplink(n, uplink, ulen);
-    return netif_share_uplink(n, uplink);
+    return system("sysctl -qw net.ipv4.ip_forward=1") ? -1 : 0;
 }
 void netif_share_stop(netif *n) {
     char cmd[128];
@@ -233,7 +227,7 @@ int netif_read(netif *n, uint8_t *buf, int max) { (void)n; (void)buf; (void)max;
 int netif_write(netif *n, const uint8_t *buf, int len) { (void)n; (void)buf; (void)len; return -1; }
 void netif_dhcp(netif *n) { (void)n; }
 void netif_close(netif *n) { (void)n; }
-int netif_share_start(netif *n, char *u, int l) { (void)n; (void)l; u[0] = 0; return -1; }
+int netif_share_start(netif *n) { (void)n; return -1; }
 int netif_share_uplink(netif *n, const char *u) { (void)n; (void)u; return -1; }
 void netif_current_uplink(netif *n, char *u, int l) { (void)n; (void)l; u[0] = 0; }
 void netif_share_stop(netif *n) { (void)n; }

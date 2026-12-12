@@ -8,6 +8,16 @@ let controlPort: UInt16 = 47570
 // MARK: - Control client
 
 struct Network { let ssid: String; let signal: Int; let channel: Int; let secure: Bool }
+/// A device on our access point (CLIENTS reply: client, mac, signal, ip, joined, limit_kbps).
+struct Client: Equatable {
+    let mac: String, signal: Int, ip: String, joined: Bool, limitKbps: Int
+    init?(_ r: [String]) {
+        guard r.count >= 5, r[0] == "client" else { return nil }
+        mac = r[1]; signal = Int(r[2]) ?? 0; ip = r[3]; joined = r[4] == "1"; limitKbps = r.count > 5 ? Int(r[5]) ?? 0 : 0
+    }
+}
+/// The newest control protocol this app knows (daemon.c CTL_PROTO).
+let appProto = 2
 
 enum Daemon {
     /// One request, one reply (lines of tab-separated fields, without the final END). nil = daemon not reachable.
@@ -73,17 +83,14 @@ func wifiGlyph(_ dbm: Int?, size: CGFloat = 13, weight: NSFont.Weight = .semibol
     if #available(macOS 13, *) {
         return NSImage(systemSymbolName: "wifi", variableValue: Double(bars(d)) / 3, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
     }
-    return NSImage(systemSymbolName: ["wifi", "wifi", "wifi", "wifi"][bars(d)], accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+    return NSImage(systemSymbolName: "wifi", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
 }
 
 /// Menu bar icon: the Wi-Fi glyph plus a small upright USB stick to its right, so it
 /// can't be mistaken for the system Wi-Fi menu. Template image, so it follows the menu bar.
 func statusIcon(signal: Int?, running: Bool) -> NSImage {
-    let name: String
-    var glyph: NSImage?
-    if !running { name = "wifi.exclamationmark"; glyph = NSImage(systemSymbolName: name, accessibilityDescription: nil) }
-    else { glyph = wifiGlyph(signal, size: 14, weight: .medium) }
-    glyph = glyph?.withSymbolConfiguration(.init(pointSize: 14, weight: .medium))
+    let glyph = running ? wifiGlyph(signal, size: 14, weight: .medium)
+        : NSImage(systemSymbolName: "wifi.exclamationmark", accessibilityDescription: nil)?.withSymbolConfiguration(.init(pointSize: 14, weight: .medium))
     let gs = glyph?.size ?? NSSize(width: 18, height: 14)
     let size = NSSize(width: gs.width + 6, height: 18)
     let img = NSImage(size: size, flipped: false) { _ in
@@ -237,7 +244,7 @@ func runAfterMenuCloses(_ menu: NSMenu?, _ action: @escaping () -> Void) {
 func viewItem(_ v: NSView) -> NSMenuItem { let i = NSMenuItem(); i.view = v; return i }
 func sectionHeader(_ t: String) -> NSMenuItem {
     if #available(macOS 14, *) { return NSMenuItem.sectionHeader(title: t) }
-    let i = NSMenuItem(title: t, action: nil, keyEquivalent: ""); i.isEnabled = false; return i
+    return note(t)
 }
 func note(_ t: String) -> NSMenuItem {
     let i = NSMenuItem(title: t, action: nil, keyEquivalent: ""); i.isEnabled = false; return i
@@ -251,7 +258,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
     var item: NSStatusItem!
     var status: [String: String]?           // nil = daemon not running
     var networks: [Network] = []
-    var clients: [[String]] = []            // access point mode: [mac, signal, ip, joined, limit_kbps]
+    var clients: [Client] = []
     var blocked: [String] = []              // MACs
     var ifaces: [(name: String, ip: String)] = []
     var portNames: [String: String] = [:]   // en0 -> "Wi-Fi", from networksetup
@@ -282,11 +289,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
             let s = Daemon.status()
             let ap = s?["mode"] == "ap"
             let rows = ap ? (Daemon.request(["CLIENTS"], timeout: 2) ?? []) : []
-            let c = rows.filter { $0.first == "client" }.map { Array($0.dropFirst()) }
+            let c = rows.compactMap(Client.init)
             let b = rows.filter { $0.first == "blocked" && $0.count > 1 }.map { $0[1] }
-            let f = ap ? (Daemon.request(["IFACES"], timeout: 2) ?? []).filter { $0.first == "iface" && $0.count >= 3 }.map { (name: $0[1], ip: $0[2]) } : []
+            // interfaces rarely change: only while the menu is open
+            let f = ap && self.menuOpen ? (Daemon.request(["IFACES"], timeout: 2) ?? []).filter { $0.first == "iface" && $0.count >= 3 }.map { (name: $0[1], ip: $0[2]) } : nil
             DispatchQueue.main.async {
-                self.status = s; self.clients = c; self.blocked = b; self.ifaces = f
+                self.status = s; self.clients = c; self.blocked = b
+                if let f = f { self.ifaces = f }
                 self.updateIcon(); self.updateWindow()
                 if self.menuOpen, let m = self.item.menu {
                     if self.menuKey() != self.builtKey { self.rebuild(m) } else { self.updateCurrentRow() }
@@ -341,9 +350,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
     /// current-network row in place: rebuilding under the pointer makes the menu flicker.
     func menuKey() -> String {
         guard let st = status else { return "off" }
-        let keys = ["state", "ssid", "secure", "rate_mode", "opt_adaptive", "opt_shortpre", "opt_hwcrypt", "error", "mode", "ap_ssid"]
+        let keys = ["proto", "state", "ssid", "secure", "rate_mode", "opt_adaptive", "opt_shortpre", "opt_hwcrypt", "error", "mode", "ap_ssid"]
         var k = keys.map { st[$0] ?? "" }.joined(separator: "|")
-        k += "|" + clients.map { $0.joined(separator: ",") }.joined(separator: ";")
+        k += "|" + clients.map { "\($0.mac),\($0.ip),\($0.joined),\($0.limitKbps),\(bars($0.signal))" }.joined(separator: ";")
         k += "|" + blocked.joined(separator: ",") + "|" + ifaces.map { $0.name }.joined(separator: ",")
         k += "|" + (st["uplink"] ?? "") + "|" + (st["uplink_choice"] ?? "")
         if st["rate_mode"] == "manual" { k += "|" + (st["rate"] ?? "") }
@@ -374,6 +383,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
         m.addItem(viewItem(HeaderRow(title: "USB Wi-Fi", on: status != nil, width: menuWidth) { [weak self] on in
             if on { self?.startDriver() } else { self?.stopDriver() }
         }))
+        if let st = status, (Int(st["proto"] ?? "") ?? 1) < appProto {
+            m.addItem(note("The driver is older than this app:"))
+            m.addItem(note("turn USB Wi-Fi off and on to update it."))
+            m.addItem(.separator())
+        }
         guard let st = status else {
             m.addItem(note("Turn on to start the WUSB54G driver."))
             m.addItem(.separator())
@@ -391,13 +405,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
             m.addItem(.separator())
             m.addItem(sectionHeader("Connected Devices"))
             if clients.isEmpty { m.addItem(note("No devices yet")) }
-            for c in clients where c.count >= 4 {
-                let mac = c[0], limit = c.count > 4 ? Int(c[4]) ?? 0 : 0
-                let i = NSMenuItem(title: c[2].isEmpty ? mac : c[2], action: nil, keyEquivalent: "")
-                i.image = wifiGlyph(Int(c[1]))
+            for c in clients {
+                let mac = c.mac, limit = c.limitKbps
+                let i = NSMenuItem(title: c.ip.isEmpty ? mac : c.ip, action: nil, keyEquivalent: "")
+                i.image = wifiGlyph(c.signal)
                 let sm = NSMenu()
                 sm.addItem(note(mac))
-                sm.addItem(note(c[3] == "1" ? "Signal \(c[1]) dBm" : "Joining…"))
+                sm.addItem(note(c.joined ? "Signal \(c.signal) dBm" : "Joining…"))
                 sm.addItem(.separator())
                 addMac(sm, "Disconnect", #selector(kickDevice(_:)), mac)
                 addMac(sm, "Block", #selector(blockDevice(_:)), mac)
@@ -564,12 +578,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
             q.async {
                 let r = Daemon.request(["AP_START", n, p, String(c)])
                 DispatchQueue.main.async {
-                    if let e = r?.first, e.first == "ERR" {
-                        let msg = e.dropFirst().joined(separator: " ")
-                        self.alert("Could not create the access point", msg == "unknown request"
-                            ? "The running driver is older than this app. Turn USB Wi-Fi off and on again with the switch at the top of the menu, then try again."
-                            : msg)
-                    }
+                    if let e = r?.first, e.first == "ERR" { self.alert("Could not create the access point", e.dropFirst().joined(separator: " ")) }
                     self.refresh()
                 }
             }

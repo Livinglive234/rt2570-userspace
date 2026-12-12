@@ -20,15 +20,6 @@ static void unlock(void) { pthread_mutex_unlock(&tx_lock); }
 
 #define LOG(...) do { if (l->verbose) { printf(__VA_ARGS__); fflush(stdout); } } while (0)
 
-static const uint8_t LLC_EAPOL[8] = {0xaa,0xaa,0x03,0x00,0x00,0x00,0x88,0x8e};
-static const uint8_t RSN_IE[] = { 48, 20, 1, 0,
-    0x00,0x0f,0xac,4, 1,0, 0x00,0x0f,0xac,4, 1,0, 0x00,0x0f,0xac,2, 0,0 };
-
-#define EK_PAIRWISE 0x0008
-#define EK_INSTALL  0x0040
-#define EK_ACK      0x0080
-#define EK_MIC      0x0100
-#define EK_SECURE   0x0200
 
 long wlan_now_ms(void) {
 #ifdef _WIN32
@@ -177,7 +168,7 @@ static int build_key_msg(uint8_t *e, uint8_t ver, uint16_t info, const uint8_t *
     return 4 + body;
 }
 
-static int verify_mic(uint8_t *e, int len, const uint8_t *kck) {
+int wlan_verify_mic(uint8_t *e, int len, const uint8_t *kck) {
     uint8_t got[16], mic[20];
     memcpy(got, e + 81, 16); memset(e + 81, 0, 16);
     hmac_sha1(kck, 16, e, len, mic);
@@ -194,7 +185,7 @@ static void send_eapol_plain(wlan_link *l, const uint8_t *e, int elen) {
 }
 
 static void send_ccmp(wlan_link *l, const uint8_t *da, const uint8_t *payload, int plen, int rate) {
-    uint8_t f[2400], aad[22], nonce[13]; int n = 0;
+    uint8_t f[2400]; int n = 0;
     if (plen > 2300) return;
     lock();
     f[n++] = 0x08; f[n++] = 0x41;                      /* data, ToDS, Protected */
@@ -211,14 +202,21 @@ static void send_ccmp(wlan_link *l, const uint8_t *da, const uint8_t *payload, i
         rt_send_hwccmp(l->d, f, n, 24, 0, rate);
         unlock(); return;
     }
-    nonce[0] = 0; memcpy(nonce + 1, l->d->mac, 6);
-    for (int i = 0; i < 6; i++) nonce[7 + i] = (uint8_t)(p >> (8 * (5 - i)));
-    aad[0] = f[0] & 0x8f; aad[1] = (uint8_t)((f[1] & ~0x38) | 0x40);
-    memcpy(aad + 2, f + 4, 18); aad[20] = 0; aad[21] = 0;
-    ccm_encrypt(l->ptk + 32, nonce, aad, 22, payload, plen, f + n, f + n + plen);
-    n += plen + 8;
+    n = wlan_ccmp_seal(f, 24, payload, plen, l->ptk + 32, p, 0);
     rt_send(l->d, f, n, rate, !(da[0] & 1) || 1);     /* frames go to the AP: always unicast at 802.11 */
     unlock();
+}
+
+int wlan_ccmp_seal(uint8_t *f, int hlen, const uint8_t *pl, int plen, const uint8_t key[16], uint64_t pn, int keyid) {
+    uint8_t *c = f + hlen, nonce[13], aad[22];
+    c[0] = (uint8_t)pn; c[1] = (uint8_t)(pn >> 8); c[2] = 0; c[3] = (uint8_t)(0x20 | keyid << 6);
+    for (int i = 0; i < 4; i++) c[4 + i] = (uint8_t)(pn >> (16 + 8 * i));
+    nonce[0] = 0; memcpy(nonce + 1, f + 10, 6);
+    for (int i = 0; i < 6; i++) nonce[7 + i] = (uint8_t)(pn >> (8 * (5 - i)));
+    aad[0] = f[0] & 0x8f; aad[1] = (uint8_t)((f[1] & ~0x38) | 0x40);
+    memcpy(aad + 2, f + 4, 18); aad[20] = f[22] & 0x0f; aad[21] = 0;
+    ccm_encrypt(key, nonce, aad, 22, pl, plen, c + 8, c + 8 + plen);
+    return hlen + 8 + plen + 8;
 }
 
 int wlan_ccmp_decrypt(const uint8_t *g, int len, const uint8_t key[16], uint8_t *pt, int *ptlen, uint64_t *pn) {
@@ -301,7 +299,7 @@ static int four_way(wlan_link *l) {
     }
     if (!got3) { LOG("no message 3 (wrong passphrase?)\n"); return -1; }
     int elen = 4 + (e[2] << 8 | e[3]);
-    if (elen > len || verify_mic(e, elen, l->ptk) || memcmp(e + 17, anonce, 32)) { LOG("message 3 failed checks\n"); return -1; }
+    if (elen > len || wlan_verify_mic(e, elen, l->ptk) || memcmp(e + 17, anonce, 32)) { LOG("message 3 failed checks\n"); return -1; }
     memcpy(l->replay, e + 9, 8);
     if (extract_gtk(l, e)) { LOG("no CCMP group key in message 3\n"); return -1; }
     mlen = build_key_msg(m, l->eapol_ver, 0x0002 | EK_PAIRWISE | EK_MIC | EK_SECURE, l->replay, NULL, NULL, 0, l->ptk);
@@ -387,7 +385,7 @@ static int handle_protected_eapol(wlan_link *l, uint8_t *e, int len) {
     int elen = 4 + (e[2] << 8 | e[3]);
     if (elen > len) return 0;
     if (info & EK_PAIRWISE) { LOG("AP started a pairwise re-key: reconnecting\n"); return -2; }
-    if (!(info & EK_ACK) || !(info & EK_MIC) || verify_mic(e, elen, l->ptk)) return 0;
+    if (!(info & EK_ACK) || !(info & EK_MIC) || wlan_verify_mic(e, elen, l->ptk)) return 0;
     if (memcmp(e + 9, l->replay, 8) <= 0) return 0;     /* replayed */
     memcpy(l->replay, e + 9, 8);
     if (extract_gtk(l, e)) { LOG("group re-key: bad key data\n"); return 0; }

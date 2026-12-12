@@ -21,7 +21,6 @@ typedef struct {
     uint64_t replay; int hs_step, hs_tries; long hs_time;
     uint64_t tx_pn, rx_pn; uint16_t last_seq;
     int ofdm;                           /* advertised OFDM rates */
-    unsigned long rx_bytes, tx_bytes;
 } ap_sta;
 
 typedef struct {                        /* per-device policy, kept across reconnects */

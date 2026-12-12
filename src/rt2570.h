@@ -125,7 +125,7 @@ void rt_set_led(rt2570 *d, int link);
 int  rt_config_bss(rt2570 *d, const uint8_t bssid[6], uint16_t basic_rates, int short_slot);
 /* Access point mode: BSSID = our MAC, accept ToDS frames, no TSF sync to other BSSs
  * (beacons are sent by software). ap=0 goes back to station filtering. */
-int  rt_config_ap(rt2570 *d, int ap, int short_slot);
+int  rt_config_ap(rt2570 *d, int ap);
 /* Transmit one 802.11 frame (no FCS; hardware appends it).
  * rate: RATE_*; ack: 1 for unicast frames that expect an ACK. */
 int  rt_send(rt2570 *d, const uint8_t *frame, int len, int rate, int ack);

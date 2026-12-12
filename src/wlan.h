@@ -5,6 +5,20 @@
 #include <stdint.h>
 #include "rt2570.h"
 
+/* Shared 802.11 / EAPOL constants (station and access point). */
+static const uint8_t LLC_EAPOL[8] = {0xaa,0xaa,0x03,0x00,0x00,0x00,0x88,0x8e};
+/* RSN IE: CCMP group and pairwise, PSK */
+static const uint8_t RSN_IE[22] = { 48, 20, 1, 0,
+    0x00,0x0f,0xac,4, 1,0, 0x00,0x0f,0xac,4, 1,0, 0x00,0x0f,0xac,2, 0,0 };
+#define EK_PAIRWISE 0x0008
+#define EK_INSTALL  0x0040
+#define EK_ACK      0x0080
+#define EK_MIC      0x0100
+#define EK_SECURE   0x0200
+#define EK_ENCDATA  0x1000
+#define MACF "%02x:%02x:%02x:%02x:%02x:%02x"
+#define MACA(m) (m)[0], (m)[1], (m)[2], (m)[3], (m)[4], (m)[5]
+
 typedef struct {
     rt2570 *d;
     char ssid[33];
@@ -48,4 +62,9 @@ int  wlan_poll(wlan_link *l, uint8_t *eth, int *len, unsigned timeout_ms);
 
 /* Decrypt a CCMP-protected 802.11 frame g (len without FCS) with a 16-byte TK.
  * pt gets the plaintext body; *pn the packet number. 0 = MIC verified. */
+/* Encrypt in place: f holds the 802.11 header (hlen bytes, A2 = transmitter); writes the
+ * CCMP header, ciphertext of pl and the MIC after it. Returns the frame length. */
+int  wlan_ccmp_seal(uint8_t *f, int hlen, const uint8_t *pl, int plen, const uint8_t key[16], uint64_t pn, int keyid);
+/* EAPOL-Key MIC check (HMAC-SHA1-128 over the whole frame with the MIC field zeroed). 0 = ok. */
+int  wlan_verify_mic(uint8_t *e, int len, const uint8_t *kck);
 int  wlan_ccmp_decrypt(const uint8_t *g, int len, const uint8_t key[16], uint8_t *pt, int *ptlen, uint64_t *pn);
