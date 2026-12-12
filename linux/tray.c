@@ -788,7 +788,7 @@ static void on_open_window(GtkMenuItem *i, gpointer u) {
     gtk_widget_show(win);
     window_refresh();
     gtk_window_present(GTK_WINDOW(win));
-    if (cur && cur->up && !connected() && !ap_mode()) rescan();
+    if (cur && cur->up && !ap_mode()) rescan();      /* fresh list, connected or not */
 }
 
 int main(int argc, char **argv) {

@@ -644,7 +644,7 @@ int main(int argc, char **argv) {
     pthread_t th, ct;
     pthread_create(&th, NULL, host_to_air, NULL);
     pthread_create(&ct, NULL, control, &ls);
-    if (!want_up && !req_ap_start) req_scan = 1;
+    if (!req_ap_start) req_scan = 1;              /* scan once at start, even before rejoining: fills the list */
     A.d = &D; A.verbose = 1;
     load_devices();
     memcpy(DH.server_mac, D.mac, 6);
@@ -715,7 +715,7 @@ int main(int argc, char **argv) {
             if (rc) unlink(SAVED_AP);
         }
         if (rr && link_up && !rd && !rc) { printf("Reconnecting to apply settings\n"); go_down(1); }
-        if (rs && !want_up) {
+        if (rs && !link_up) {
             set_state("scanning");
             wlan_bss tmp[64]; int n = wlan_scan(&D, tmp, 64, 120);
             pthread_mutex_lock(&mu);
