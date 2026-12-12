@@ -88,6 +88,23 @@ static char built_key[8192];
 static int building;                   /* ignore toggles while the menu is rebuilt */
 static int scanning;
 static char self_dir[PATH_MAX];
+static int attached = 1;               /* adapter plugged in (checked while the driver is off) */
+
+/* Is a WUSB54G v4 (13b1:000d) on the USB bus? Reads sysfs; no privileges needed. */
+static int adapter_attached(void) {
+    GDir *d = g_dir_open("/sys/bus/usb/devices", 0, NULL);
+    const char *e; int found = 0;
+    if (!d) return 1;                  /* can't tell: don't block starting the driver */
+    while (!found && (e = g_dir_read_name(d))) {
+        char *pv = g_strdup_printf("/sys/bus/usb/devices/%s/idVendor", e), *pp = g_strdup_printf("/sys/bus/usb/devices/%s/idProduct", e);
+        char *v = NULL, *p = NULL;
+        if (g_file_get_contents(pv, &v, NULL, NULL) && g_file_get_contents(pp, &p, NULL, NULL))
+            found = !strncmp(v, "13b1", 4) && !strncmp(p, "000d", 4);
+        g_free(v); g_free(p); g_free(pv); g_free(pp);
+    }
+    g_dir_close(d);
+    return found;
+}
 
 static const char *sv(const char *k) {
     const char *v = cur && cur->st ? g_hash_table_lookup(cur->st, k) : NULL;
@@ -140,6 +157,7 @@ static void update_icon(void);
 
 static gboolean apply_snapshot(gpointer p) {
     snapshot_free(cur); cur = p;
+    attached = cur->up || adapter_attached();
     update_icon(); rebuild();
     return G_SOURCE_REMOVE;
 }
@@ -230,7 +248,7 @@ static gboolean periodic_ifaces(gpointer u) {
 
 static void update_icon(void) {
     const char *name, *desc;
-    if (!cur || !cur->up) { name = "rt2570-off-symbolic"; desc = "USB Wi-Fi: off"; }
+    if (!cur || !cur->up) { name = "rt2570-off-symbolic"; desc = attached ? "USB Wi-Fi: off" : "USB Wi-Fi: adapter not connected"; }
     else if (ap_mode()) { name = "rt2570-ap-symbolic"; desc = "USB Wi-Fi: access point"; }
     else if (connected()) {
         int s = si("signal");
@@ -324,7 +342,14 @@ static void create_ap(void) {
 
 /* ---------------- driver on/off ---------------- */
 
+static gboolean show_error(gpointer p);
 static void start_driver(void) {
+    if (!adapter_attached()) {
+        attached = 0; update_icon(); built_key[0] = 0; rebuild();
+        char **m = g_new0(char *, 3);
+        m[0] = g_strdup("The USB Wi-Fi adapter isn't connected"); m[1] = g_strdup("Plug in the Linksys WUSB54G, then turn USB Wi-Fi on.");
+        show_error(m); return;
+    }
     char exe[PATH_MAX + 16];
     snprintf(exe, sizeof exe, "%s/rt2570d", self_dir);
     if (access(exe, X_OK)) snprintf(exe, sizeof exe, "rt2570d");
@@ -398,7 +423,7 @@ static void key_add(GString *k, const char *s) { g_string_append(k, s); g_string
 
 /* Everything the menu shows, so it is only rebuilt (which closes it in some panels) on change. */
 static void menu_key(GString *k) {
-    if (!cur || !cur->up) { key_add(k, "off"); return; }
+    if (!cur || !cur->up) { key_add(k, attached ? "off" : "unplugged"); return; }
     static const char *keys[] = {"proto", "admin", "state", "ssid", "mode", "ip", "rate", "rate_mode", "opt_adaptive",
                                  "opt_shortpre", "opt_hwcrypt", "error", "ap_ssid", "ap_channel", "ap_clients", "uplink", "uplink_choice"};
     for (unsigned i = 0; i < G_N_ELEMENTS(keys); i++) key_add(k, sv(keys[i]));
@@ -426,7 +451,8 @@ static void rebuild(void) {
     gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(onoff), up);
     g_signal_connect(onoff, "toggled", G_CALLBACK(on_toggle_driver), NULL);
     if (!up) {
-        label_item(m, "Driver off: tick USB Wi-Fi to start it");
+        gtk_widget_set_sensitive(onoff, attached);
+        label_item(m, attached ? "Driver off: tick USB Wi-Fi to start it" : "The USB Wi-Fi adapter isn't connected");
         sep(m); action(m, "Quit", G_CALLBACK(on_quit), NULL, NULL, NULL);
         goto done;
     }
@@ -544,7 +570,7 @@ int main(int argc, char **argv) {
     app_indicator_set_icon_theme_path(ind, icons);
     app_indicator_set_status(ind, APP_INDICATOR_STATUS_ACTIVE);
 
-    cur = fetch(); update_icon(); rebuild();
+    cur = fetch(); attached = cur->up || adapter_attached(); update_icon(); rebuild();
     g_timeout_add_seconds(1, tick, NULL);
     g_timeout_add_seconds(30, periodic_scan, NULL);
     g_timeout_add_seconds(10, periodic_ifaces, NULL);

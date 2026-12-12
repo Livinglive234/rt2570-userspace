@@ -2,6 +2,7 @@
 // Talks to the daemon over its loopback control port (see src/daemon.c), and can start
 // the bundled daemon with an administrator prompt.
 import AppKit
+import IOKit
 
 let controlSocket = "/var/run/rt2570d.sock"
 
@@ -74,6 +75,20 @@ enum Daemon {
             return Network(ssid: r[4...].joined(separator: "\t"), signal: s, channel: c, secure: r[3] == "1")
         }
     }
+}
+
+/// Whether a WUSB54G v4 (13b1:000d) is plugged into this Mac. Needs no privileges; an
+/// adapter handed to a virtual machine doesn't count.
+func adapterAttached() -> Bool {
+    guard let match = IOServiceMatching("IOUSBHostDevice") as NSMutableDictionary? else { return false }
+    match["idVendor"] = 0x13b1
+    match["idProduct"] = 0x000d
+    var it: io_iterator_t = 0
+    guard IOServiceGetMatchingServices(kIOMainPortDefault, match, &it) == KERN_SUCCESS else { return false }
+    defer { IOObjectRelease(it) }
+    let dev = IOIteratorNext(it)
+    if dev != 0 { IOObjectRelease(dev); return true }
+    return false
 }
 
 func bars(_ dbm: Int) -> Int { dbm >= -60 ? 3 : dbm >= -72 ? 2 : 1 }
@@ -184,7 +199,7 @@ final class NetworkRow: NSView {
 /// Here the switch starts and stops the adapter driver.
 final class HeaderRow: NSView {
     let onToggle: (Bool) -> Void
-    init(title: String, on: Bool, width: CGFloat, onToggle: @escaping (Bool) -> Void) {
+    init(title: String, on: Bool, enabled: Bool = true, width: CGFloat, onToggle: @escaping (Bool) -> Void) {
         self.onToggle = onToggle
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: 38))
         let t = NSTextField(labelWithString: title)
@@ -197,6 +212,7 @@ final class HeaderRow: NSView {
         sw.sizeToFit()
         sw.frame.origin = NSPoint(x: width - sw.frame.width - 14, y: (38 - sw.frame.height) / 2)
         sw.setAccessibilityLabel("Adapter driver")
+        sw.isEnabled = enabled
         addSubview(sw)
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -265,6 +281,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
     var ifaces: [(name: String, ip: String)] = []
     var portNames: [String: String] = [:]   // en0 -> "Wi-Fi", from networksetup
     var apMode: Bool { status?["mode"] == "ap" }
+    var attached = true                     // adapter plugged in (checked while the driver is off)
     /// Like the system Wi-Fi menu: settings and the access point need an administrator.
     var isAdmin: Bool { status?["admin"] == "1" }
     func adminOnly(_ i: NSMenuItem) {
@@ -304,6 +321,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
             let f = ap && self.menuOpen ? (Daemon.request(["IFACES"], timeout: 2) ?? []).filter { $0.first == "iface" && $0.count >= 3 }.map { (name: $0[1], ip: $0[2]) } : nil
             DispatchQueue.main.async {
                 self.status = s; self.clients = c; self.blocked = b
+                self.attached = s != nil || adapterAttached()
                 if let f = f { self.ifaces = f }
                 self.updateIcon(); self.updateWindow()
                 if self.menuOpen, let m = self.item.menu {
@@ -331,7 +349,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
     var iconKey = ""
     func updateIcon() {
         let sig = connected ? Int(status?["signal"] ?? "") : apMode ? -40 : nil
-        let tip = apMode ? "USB Wi-Fi: access point \(status?["ap_ssid"] ?? "")" : status == nil ? "USB Wi-Fi: driver off"
+        let tip = apMode ? "USB Wi-Fi: access point \(status?["ap_ssid"] ?? "")"
+            : status == nil ? (attached ? "USB Wi-Fi: driver off" : "USB Wi-Fi: adapter not connected")
             : connected ? "USB Wi-Fi: \(currentSSID)" : "USB Wi-Fi: \(status?["state"] ?? "")"
         let key = "\(status != nil)|\(connected)|\(sig.map { bars($0) } ?? -1)|\(tip)"
         if key == iconKey { return }                 // only touch the status item when it changes
@@ -358,7 +377,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
     /// Everything that changes the menu's structure. Signal, rate and IP only update the
     /// current-network row in place: rebuilding under the pointer makes the menu flicker.
     func menuKey() -> String {
-        guard let st = status else { return "off" }
+        guard let st = status else { return attached ? "off" : "unplugged" }
         let keys = ["proto", "admin", "state", "ssid", "secure", "rate_mode", "opt_adaptive", "opt_shortpre", "opt_hwcrypt", "error", "mode", "ap_ssid"]
         var k = keys.map { st[$0] ?? "" }.joined(separator: "|")
         k += "|" + clients.map { "\($0.mac),\($0.ip),\($0.joined),\($0.limitKbps),\(bars($0.signal))" }.joined(separator: ";")
@@ -390,7 +409,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
         m.removeAllItems()
         m.minimumWidth = menuWidth
         m.autoenablesItems = true
-        m.addItem(viewItem(HeaderRow(title: "USB Wi-Fi", on: status != nil, width: menuWidth) { [weak self] on in
+        m.addItem(viewItem(HeaderRow(title: "USB Wi-Fi", on: status != nil, enabled: status != nil || attached, width: menuWidth) { [weak self] on in
             if on { self?.startDriver() } else { self?.stopDriver() }
         }))
         if let st = status, (Int(st["proto"] ?? "") ?? 1) < appProto {
@@ -399,7 +418,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
             m.addItem(.separator())
         }
         guard let st = status else {
-            m.addItem(note("Turn on to start the WUSB54G driver."))
+            m.addItem(note(attached ? "Turn on to start the WUSB54G driver." : "The USB Wi-Fi adapter isn't connected."))
             m.addItem(.separator())
             add(m, "Quit USB Wi-Fi", #selector(quit), key: "q")
             return
@@ -643,6 +662,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
     @objc func setRate(_ s: NSMenuItem) { let r = s.tag; q.async { _ = Daemon.request(["RATE", String(r)]); DispatchQueue.main.async { self.refresh() } } }
 
     @objc func startDriver() {
+        guard adapterAttached() else {
+            attached = false; updateIcon()
+            alert("The USB Wi-Fi adapter isn't connected", "Plug in the Linksys WUSB54G, then turn USB Wi-Fi on.")
+            return
+        }
         guard let exe = Bundle.main.path(forAuxiliaryExecutable: "rt2570d") else {
             alert("Driver missing", "rt2570d is not inside the app bundle."); return
         }
