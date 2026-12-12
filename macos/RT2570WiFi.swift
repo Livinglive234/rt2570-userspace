@@ -110,13 +110,19 @@ func rateText(_ units: Int) -> String {
 final class NetworkRow: NSView {
     let onClick: () -> Void
     let active: Bool
-    var hover = false { didSet { needsDisplay = true } }
+    var hover = false { didSet { if hover != oldValue { needsDisplay = true } } }
+    private var icon: NSImageView!
+    private var sub: NSTextField?
+    func update(detail: String, signal: Int?) {
+        if sub?.stringValue != detail { sub?.stringValue = detail }
+        icon.image = wifiGlyph(signal)
+    }
 
     init(name: String, detail: String?, signal: Int?, active: Bool, secure: Bool, width: CGFloat, onClick: @escaping () -> Void) {
         self.onClick = onClick; self.active = active
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: detail == nil ? 36 : 44))
         let h = frame.height
-        let icon = NSImageView(frame: NSRect(x: 21, y: (h - 26) / 2 + 1, width: 26, height: 26))
+        icon = NSImageView(frame: NSRect(x: 21, y: (h - 26) / 2 + 1, width: 26, height: 26))
         icon.image = wifiGlyph(signal); icon.imageScaling = .scaleNone
         icon.contentTintColor = active ? .white : .labelColor
         addSubview(icon)
@@ -129,7 +135,7 @@ final class NetworkRow: NSView {
             let sub = NSTextField(labelWithString: d)
             sub.font = .systemFont(ofSize: 11); sub.textColor = .secondaryLabelColor; sub.lineBreakMode = .byTruncatingTail
             sub.frame = NSRect(x: 57, y: h / 2 - 15, width: width - 57 - 36, height: 14)
-            addSubview(sub)
+            addSubview(sub); self.sub = sub
         }
         if secure {
             let lock = NSImageView(frame: NSRect(x: width - 34, y: (h - 16) / 2, width: 16, height: 16))
@@ -227,11 +233,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
         q.async {
             let s = Daemon.status()
             DispatchQueue.main.async {
-                let changed = (s == nil) != (self.status == nil) || s?["state"] != self.status?["state"]
-                    || s?["ssid"] != self.status?["ssid"] || s?["rate"] != self.status?["rate"] || s?["signal"] != self.status?["signal"]
                 self.status = s
                 self.updateIcon(); self.updateWindow()
-                if changed, self.menuOpen, let m = self.item.menu { self.rebuild(m) }
+                if self.menuOpen, let m = self.item.menu {
+                    if self.menuKey() != self.builtKey { self.rebuild(m) } else { self.updateCurrentRow() }
+                }
                 then?()
             }
         }
@@ -246,17 +252,22 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
                 self.scanning = false
                 if let n = n { self.networks = n }
                 self.table?.reloadData()
-                if let m = self.item.menu, self.menuOpen { self.rebuild(m) }
+                if let m = self.item.menu, self.menuOpen, self.menuKey() != self.builtKey { self.rebuild(m) }
             }
         }
     }
 
+    var iconKey = ""
     func updateIcon() {
         let sig = connected ? Int(status?["signal"] ?? "") : nil
+        let tip = status == nil ? "USB Wi-Fi: driver off"
+            : connected ? "USB Wi-Fi: \(currentSSID)" : "USB Wi-Fi: \(status?["state"] ?? "")"
+        let key = "\(status != nil)|\(connected)|\(sig.map { bars($0) } ?? -1)|\(tip)"
+        if key == iconKey { return }                 // only touch the status item when it changes
+        iconKey = key
         item.button?.image = statusIcon(signal: sig, running: status != nil)
         item.button?.appearsDisabled = !connected
-        item.button?.toolTip = status == nil ? "USB Wi-Fi: driver off"
-            : connected ? "USB Wi-Fi: \(currentSSID)" : "USB Wi-Fi: \(status?["state"] ?? "")"
+        item.button?.toolTip = tip
     }
 
     // MARK: Menu
@@ -267,8 +278,38 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
     func menuNeedsUpdate(_ m: NSMenu) { rebuild(m) }
 
     let menuWidth: CGFloat = 300
+    var builtKey = ""
+    weak var currentRow: NetworkRow?
+
+    /// Everything that changes the menu's structure. Signal, rate and IP only update the
+    /// current-network row in place: rebuilding under the pointer makes the menu flicker.
+    func menuKey() -> String {
+        guard let st = status else { return "off" }
+        let keys = ["state", "ssid", "secure", "rate_mode", "opt_adaptive", "opt_shortpre", "opt_hwcrypt", "error", "mode", "ap_ssid"]
+        var k = keys.map { st[$0] ?? "" }.joined(separator: "|")
+        if st["rate_mode"] == "manual" { k += "|" + (st["rate"] ?? "") }
+        k += "|\(scanning)|" + networks.map { "\($0.ssid)\($0.secure)\(bars($0.signal))" }.joined(separator: ",")
+        return k
+    }
+
+    func currentDetail(_ st: [String: String]) -> String {
+        if connected {
+            var d = rateText(Int(st["rate"] ?? "") ?? 0)
+            if let ip = st["ip"], !ip.isEmpty { d += " · " + ip }
+            return d
+        }
+        if let e = st["error"], !e.isEmpty { return e }
+        return "Connecting…"
+    }
+
+    func updateCurrentRow() {
+        guard let st = status, let row = currentRow else { return }
+        row.update(detail: currentDetail(st), signal: connected ? Int(st["signal"] ?? "") : nil)
+    }
 
     func rebuild(_ m: NSMenu) {
+        builtKey = menuKey()
+        currentRow = nil
         m.removeAllItems()
         m.minimumWidth = menuWidth
         m.addItem(viewItem(HeaderRow(title: "USB Wi-Fi", on: status != nil, width: menuWidth) { [weak self] on in
@@ -282,16 +323,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
         }
         let state = st["state"] ?? ""
         if state == "connected" || state == "connecting" {
-            var detail: String
-            if connected {
-                detail = rateText(Int(st["rate"] ?? "") ?? 0)
-                if let ip = st["ip"], !ip.isEmpty { detail += " · " + ip }
-            } else {
-                detail = "Connecting…"
-                if let e = st["error"], !e.isEmpty { detail = e }
-            }
-            m.addItem(viewItem(NetworkRow(name: currentSSID, detail: detail, signal: connected ? Int(st["signal"] ?? "") : nil,
-                                          active: true, secure: st["secure"] == "1", width: menuWidth) { [weak self] in self?.showWindow() }))
+            let detail = currentDetail(st)
+            let row = NetworkRow(name: currentSSID, detail: detail, signal: connected ? Int(st["signal"] ?? "") : nil,
+                                 active: true, secure: st["secure"] == "1", width: menuWidth) { [weak self] in self?.showWindow() }
+            currentRow = row
+            m.addItem(viewItem(row))
         }
         let others = networks.filter { !(state != "idle" && $0.ssid == currentSSID) }
         m.addItem(.separator())
