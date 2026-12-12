@@ -21,7 +21,7 @@ static int read_passphrase(const char *prompt, char *buf, size_t n) {
 #include <unistd.h>
 static int read_passphrase(const char *prompt, char *buf, size_t n) {
     const char *env = getenv("RT2570_PSK");
-    if (env) { strncpy(buf, env, n - 1); buf[n-1] = 0; return 0; }
+    if (env) { strncpy(buf, env, n - 1); buf[n-1] = 0; unsetenv("RT2570_PSK"); return 0; }  /* not inherited by commands we run */
     struct termios old, quiet; int tty = isatty(0) && tcgetattr(0, &old) == 0;
     fputs(prompt, stderr);
     if (tty) { quiet = old; quiet.c_lflag &= ~(tcflag_t)ECHO; tcsetattr(0, TCSANOW, &quiet); }

@@ -117,6 +117,21 @@ printf 'AP_UPLINK\ten7\n' | nc 127.0.0.1 47570                  # empty = automa
 Other tools: `rt2570-join` (association/handshake/DHCP test), `tests/crypto_test.c`
 (SHA-1, HMAC, PBKDF2, AES, key unwrap and CCM against published test vectors).
 
+## Passwords and keys
+
+- Passwords are never stored. `rt2570d` keeps the PMK derived from the password and network
+  name (what wpa_supplicant and NetworkManager store too) in
+  `/Library/Application Support/rt2570d` (Linux: `/var/lib/rt2570d`): a root-only directory,
+  files created 0600 from the start and renamed into place. A saved file that isn't
+  root-owned and private is refused.
+- The driver runs with umask 077 and without core dumps, wipes keys when it exits, and its
+  log is readable by root only. Passwords never appear in the log or on a command line
+  (on Linux they go to NetworkManager over stdin). `RT2570_PSK` is removed from the
+  environment once read.
+- The control port only listens on 127.0.0.1, and nothing it returns contains a password
+  or key. Any program on this Mac can send it requests, though (connect, start an
+  access point): it is not a security boundary between local users.
+
 ## Notes on the chip
 
 Things that differ from Linux `rt2500usb` and matter:

@@ -51,18 +51,28 @@ int kernel_iface(char *out, size_t n) {
     return -1;
 }
 
-/* Run argv (no shell, so SSIDs and passwords are never interpreted); stdout into out. */
-static int run(char *const argv[], char *out, size_t n) {
-    int pfd[2];
+/* Run argv (no shell, so SSIDs are never interpreted); stdout into out. `input`, if
+ * given, goes to its stdin: secrets travel that way, never on the command line, where
+ * every user could read them with ps. */
+static int run_in(char *const argv[], const char *input, char *out, size_t n) {
+    int pfd[2], ifd[2] = {-1, -1};
     if (pipe(pfd)) return -1;
+    if (input && pipe(ifd)) { close(pfd[0]); close(pfd[1]); return -1; }
     pid_t pid = fork();
-    if (pid < 0) { close(pfd[0]); close(pfd[1]); return -1; }
+    if (pid < 0) { close(pfd[0]); close(pfd[1]); if (input) { close(ifd[0]); close(ifd[1]); } return -1; }
     if (pid == 0) {
         dup2(pfd[1], 1); close(pfd[0]); close(pfd[1]);
+        if (input) { dup2(ifd[0], 0); close(ifd[0]); close(ifd[1]); }
         execvp(argv[0], argv);
         _exit(127);
     }
     close(pfd[1]);
+    if (input) {
+        close(ifd[0]);
+        size_t l = strlen(input);
+        if (write(ifd[1], input, l) != (ssize_t)l || write(ifd[1], "\n", 1) != 1) { /* nmcli will fail and say so */ }
+        close(ifd[1]);
+    }
     size_t got = 0; ssize_t r;
     while ((r = read(pfd[0], out + got, n - 1 - got)) > 0 && got + (size_t)r < n - 1) got += (size_t)r;
     if (r > 0) got += (size_t)r;
@@ -71,6 +81,7 @@ static int run(char *const argv[], char *out, size_t n) {
     int st; waitpid(pid, &st, 0);
     return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
+static int run(char *const argv[], char *out, size_t n) { return run_in(argv, NULL, out, n); }
 
 /* nmcli -t output: fields split on ':', with "\:" for a literal colon. */
 static int split_fields(char *line, char **f, int max) {
@@ -134,9 +145,12 @@ void kernel_mode_run(int ls, const char *ifn, volatile int *running) {
         if (!strcmp(req, "STATUS")) status(c, ifn);
         else if (!strcmp(req, "SCAN")) scan(c, ifn);
         else if (!strcmp(req, "CONNECT") && a1 && *a1) {
-            char *with[] = {"nmcli", "dev", "wifi", "connect", a1, "password", a2, "ifname", (char *)ifn, NULL};
+            /* --ask makes nmcli read the password from stdin instead of argv */
+            char *with[] = {"nmcli", "--ask", "dev", "wifi", "connect", a1, "ifname", (char *)ifn, NULL};
             char *open_[] = {"nmcli", "dev", "wifi", "connect", a1, "ifname", (char *)ifn, NULL};
-            int r = run(a2 && *a2 ? with : open_, out, sizeof out);
+            int secure = a2 && *a2;
+            int r = run_in(secure ? with : open_, secure ? a2 : NULL, out, sizeof out);
+            memset(out, 0, sizeof out);
             if (r) sendf(c, "ERR\tNetworkManager could not connect\nEND\n"); else sendf(c, "OK\nEND\n");
         } else if (!strcmp(req, "DISCONNECT")) {
             char *a[] = {"nmcli", "dev", "disconnect", (char *)ifn, NULL};

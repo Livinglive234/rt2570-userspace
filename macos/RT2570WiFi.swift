@@ -633,7 +633,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
             alert("Driver missing", "rt2570d is not inside the app bundle."); return
         }
         let esc = exe.replacingOccurrences(of: "'", with: "'\\''")
-        let cmd = "'\(esc)' >> /var/log/rt2570d.log 2>&1 < /dev/null &"
+        // umask 077: the log (network names, device addresses) is readable by root only
+        let cmd = "umask 077; '\(esc)' >> /var/log/rt2570d.log 2>&1 < /dev/null &"
         let script = "do shell script \"\(cmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))\" with administrator privileges with prompt \"RT2570 Wi-Fi wants to start the USB Wi-Fi driver.\""
         // osascript in the background, so the app keeps running while the password prompt is up
         DispatchQueue.global().async {

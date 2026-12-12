@@ -50,6 +50,8 @@
 #include <errno.h>
 #include <stdarg.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -89,8 +91,13 @@ static volatile long last_uplink_check;       /* 0 = re-pick the shared interfac
 static int req_ap_start, req_ap_stop;
 static char ap_ssid[33], uplink[32], uplink_choice[32]; static uint8_t ap_pmk[32]; static int ap_rsn, ap_ch = 6;
 
-static void save_options(void) {
+static void state_dir(void) {
     mkdir(STATE_DIR, 0700);
+    chmod(STATE_DIR, 0700);                     /* tighten a directory left looser by someone */
+}
+
+static void save_options(void) {
+    state_dir();
     FILE *f = fopen(SAVED_OPT, "w");
     if (f) { fprintf(f, "adaptive %d\nshortpre %d\nhwcrypt %d\n", opt_adaptive, opt_shortpre, opt_hwcrypt);
              if (uplink_choice[0]) fprintf(f, "uplink %s\n", uplink_choice);
@@ -176,63 +183,87 @@ static void *host_to_air(void *arg) {
     return NULL;
 }
 
-/* ---------- saved network (SSID + PMK, root-only file) ---------- */
+/* ---------- saved secrets (SSID + PMK) ----------
+ * Stored the way wpa_supplicant and NetworkManager do: a file only root can read, in a
+ * root-only directory. The PMK (derived from the password and SSID) is stored, never the
+ * password itself. Files are created 0600 from the start (no window where they're
+ * readable), written to a temporary name and renamed into place, and on load a file that
+ * isn't root's or that others can read is refused. */
+static void write_secret(const char *path, const char *head, const uint8_t *pmk) {
+    char tmp[256], hex[65];
+    state_dir();
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) { perror("rt2570d: save"); return; }
+    for (int i = 0; pmk && i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", pmk[i]);
+    FILE *f = fdopen(fd, "w");
+    if (!f) { close(fd); unlink(tmp); return; }
+    fprintf(f, "%s%s\n", head, pmk ? hex : "");
+    int ok = fflush(f) == 0 && fsync(fd) == 0;
+    fclose(f);
+    memset(hex, 0, sizeof hex);
+    if (ok) rename(tmp, path); else unlink(tmp);
+}
+
+/* Opens a saved secret if it is root's and private; NULL otherwise. */
+static FILE *open_secret(const char *path) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != 0 || (st.st_mode & 077)) {
+        fprintf(stderr, "rt2570d: ignoring %s: it must be a root-owned file only root can read\n", path);
+        close(fd); return NULL;
+    }
+    FILE *f = fdopen(fd, "r");
+    if (!f) close(fd);
+    return f;
+}
+
+static int parse_pmk(const char *line, uint8_t pmk[32]) {
+    if (strspn(line, "0123456789abcdefABCDEF") < 64) return -1;
+    for (int i = 0; i < 32; i++) { unsigned v; sscanf(line + 2 * i, "%2x", &v); pmk[i] = (uint8_t)v; }
+    return 0;
+}
+
 static void save_network(void) {
-    mkdir(STATE_DIR, 0700);
-    FILE *f = fopen(SAVED_NET ".tmp", "wb");
-    if (!f) return;
-    chmod(SAVED_NET ".tmp", 0600);
-    fprintf(f, "%s\n", L.ssid);
-    if (L.have_pmk) for (int i = 0; i < 32; i++) fprintf(f, "%02x", L.pmk[i]);
-    fprintf(f, "\n"); fclose(f);
-    rename(SAVED_NET ".tmp", SAVED_NET);
+    char head[64]; snprintf(head, sizeof head, "%s\n", L.ssid);
+    write_secret(SAVED_NET, head, L.have_pmk ? L.pmk : NULL);
 }
 static int load_network(void) {
-    FILE *f = fopen(SAVED_NET, "rb"); char line[128];
+    FILE *f = open_secret(SAVED_NET); char line[128];
     if (!f) return -1;
     int ok = fgets(line, sizeof line, f) != NULL;
     if (ok) {
         line[strcspn(line, "\n")] = 0; snprintf(L.ssid, sizeof L.ssid, "%s", line);
-        L.have_pmk = 0;
-        if (fgets(line, sizeof line, f) && strlen(line) >= 64) {
-            for (int i = 0; i < 32; i++) { unsigned v; sscanf(line + 2 * i, "%2x", &v); L.pmk[i] = (uint8_t)v; }
-            L.have_pmk = 1;
-        }
+        L.have_pmk = fgets(line, sizeof line, f) && parse_pmk(line, L.pmk) == 0;
     }
+    memset(line, 0, sizeof line);
     fclose(f);
     return ok && L.ssid[0] ? 0 : -1;
 }
 
 static void save_ap(void) {
-    mkdir(STATE_DIR, 0700);
-    FILE *f = fopen(SAVED_AP ".tmp", "wb");
-    if (!f) return;
-    chmod(SAVED_AP ".tmp", 0600);
-    fprintf(f, "%s\n%d\n", ap_ssid, ap_ch);
-    if (ap_rsn) for (int i = 0; i < 32; i++) fprintf(f, "%02x", ap_pmk[i]);
-    fprintf(f, "\n"); fclose(f);
-    rename(SAVED_AP ".tmp", SAVED_AP);
+    char head[64]; snprintf(head, sizeof head, "%s\n%d\n", ap_ssid, ap_ch);
+    write_secret(SAVED_AP, head, ap_rsn ? ap_pmk : NULL);
 }
 static int load_ap(void) {
-    FILE *f = fopen(SAVED_AP, "rb"); char line[128];
+    FILE *f = open_secret(SAVED_AP); char line[128];
     if (!f) return -1;
     int ok = fgets(line, sizeof line, f) != NULL;
     if (ok) {
         line[strcspn(line, "\n")] = 0; snprintf(ap_ssid, sizeof ap_ssid, "%s", line);
         if (fgets(line, sizeof line, f)) ap_ch = atoi(line);
         if (ap_ch < 1 || ap_ch > 13) ap_ch = 6;
-        ap_rsn = 0;
-        if (fgets(line, sizeof line, f) && strlen(line) >= 64) {
-            for (int i = 0; i < 32; i++) { unsigned v; sscanf(line + 2 * i, "%2x", &v); ap_pmk[i] = (uint8_t)v; }
-            ap_rsn = 1;
-        }
+        ap_rsn = fgets(line, sizeof line, f) && parse_pmk(line, ap_pmk) == 0;
     }
+    memset(line, 0, sizeof line);
     fclose(f);
     return ok && ap_ssid[0] ? 0 : -1;
 }
 
 static void save_devices(void) {
-    mkdir(STATE_DIR, 0700);
+    state_dir();
     FILE *f = fopen(SAVED_DEV, "w");
     if (!f) return;
     for (int i = 0; i < AP_MAX_POLICY; i++) if (A.pol[i].used) {
@@ -495,6 +526,11 @@ static void apply_controls(void) {
 int main(int argc, char **argv) {
     if (geteuid() != 0) { fprintf(stderr, "rt2570d needs root (it creates a network interface): run with sudo\n"); return 2; }
     setvbuf(stdout, NULL, _IOLBF, 0);
+    umask(077);                                   /* everything we create is private */
+    struct rlimit nocore = {0, 0};
+    setrlimit(RLIMIT_CORE, &nocore);              /* keys must not end up in a core dump */
+    struct stat lst;                              /* a log file left world-readable by older versions */
+    if (fstat(1, &lst) == 0 && S_ISREG(lst.st_mode)) fchmod(1, 0600);
     memset(&L, 0, sizeof L);
     L.verbose = 1;
     L.data_rate = RATE_11M;
@@ -674,5 +710,6 @@ int main(int argc, char **argv) {
     netif_close(&N);
     rt_radio_off(&D);
     rt_close(&D);
+    memset(L.pmk, 0, sizeof L.pmk); memset(ap_pmk, 0, sizeof ap_pmk); memset(A.pmk, 0, sizeof A.pmk);
     return 0;
 }
