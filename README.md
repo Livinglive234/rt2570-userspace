@@ -10,7 +10,7 @@ interface.
 
 ## Status
 
-**macOS works. Linux and Windows are incomplete.**
+**macOS and Linux work. Windows is incomplete.**
 
 | Platform | State |
 |---|---|
