@@ -70,7 +70,9 @@ static reply *req1(const char *a, int t) { const char *f[] = {a}; return request
 
 /* ---------------- state ---------------- */
 
-typedef struct { char mac[18]; int signal; char ip[16]; int joined, limit; } client;
+typedef struct { char mac[18]; int signal; char ip[16]; int joined, limit; char name[33], kind[12]; } client;
+/* what to call a device: its own name, else its address */
+#define CLIENT_TITLE(c) (*(c)->name ? (c)->name : *(c)->ip ? (c)->ip : (c)->mac)
 typedef struct { char ssid[33]; int signal, ch, secure; } network;
 typedef struct { char name[32]; char ip[16]; } iface;
 
@@ -143,6 +145,7 @@ static snapshot *fetch(void) {
                 client *c = &s->cl[s->ncl++];
                 g_strlcpy(c->mac, f[1], sizeof c->mac); c->signal = atoi(f[2]);
                 g_strlcpy(c->ip, f[3], sizeof c->ip); c->joined = atoi(f[4]); c->limit = atoi(f[5]);
+                if (k >= 8) { g_strlcpy(c->name, f[6], sizeof c->name); g_strlcpy(c->kind, f[7], sizeof c->kind); }
             } else if (k >= 2 && !strcmp(f[0], "blocked") && s->nbl < 16) g_strlcpy(s->blocked[s->nbl++], f[1], 18);
             g_strfreev(f);
         }
@@ -472,7 +475,7 @@ static void menu_key(GString *k) {
                                  "opt_shortpre", "opt_hwcrypt", "error", "ap_ssid", "ap_channel", "ap_clients", "uplink", "uplink_choice"};
     for (unsigned i = 0; i < G_N_ELEMENTS(keys); i++) key_add(k, sv(keys[i]));
     if (connected()) key_add(k, bars(si("signal")));
-    for (int i = 0; i < cur->ncl; i++) g_string_append_printf(k, "%s,%s,%d,%d,%s;", cur->cl[i].mac, cur->cl[i].ip, cur->cl[i].joined, cur->cl[i].limit, bars(cur->cl[i].signal));
+    for (int i = 0; i < cur->ncl; i++) g_string_append_printf(k, "%s,%s,%s,%s,%d,%d,%s;", cur->cl[i].mac, cur->cl[i].ip, cur->cl[i].name, cur->cl[i].kind, cur->cl[i].joined, cur->cl[i].limit, bars(cur->cl[i].signal));
     for (int i = 0; i < cur->nbl; i++) key_add(k, cur->blocked[i]);
     for (int i = 0; i < nifs; i++) key_add(k, ifs[i].name);
     g_string_append_printf(k, "%d|", scanning);
@@ -523,9 +526,13 @@ static void rebuild(void) {
         label_item(m, cur->ncl ? "Connected Devices" : "No devices yet");
         for (int i = 0; i < cur->ncl; i++) {
             client *c = &cur->cl[i];
-            snprintf(t, sizeof t, "%s  %s%s", *c->ip ? c->ip : c->mac, c->joined ? bars(c->signal) : "joining…",
+            snprintf(t, sizeof t, "%s  %s%s", CLIENT_TITLE(c), c->joined ? bars(c->signal) : "joining…",
                      c->limit ? "  (limited)" : "");
             GtkWidget *sm = submenu(m, t);
+            if (*c->kind || *c->name) {
+                snprintf(t, sizeof t, "%s%s%s", c->kind, *c->kind && *c->name ? " · " : "", *c->name ? c->ip : "");
+                if (*t) label_item(sm, t);
+            }
             label_item(sm, c->mac);
             admin_only(action(sm, "Disconnect", G_CALLBACK(on_simple), "KICK", c->mac, NULL));
             admin_only(action(sm, "Block", G_CALLBACK(on_simple), "BLOCK", c->mac, "1"));
@@ -702,8 +709,8 @@ static void window_refresh(void) {
         for (int i = 0; i < cur->ncl; i++) {
             client *c = &cur->cl[i];
             GtkWidget *h = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-            snprintf(t, sizeof t, "%s  %s%s", *c->ip ? c->ip : c->mac, c->joined ? bars(c->signal) : "joining…", c->limit ? "  (limited)" : "");
-            GtkWidget *l = wlabel(h, t, 0, 0); gtk_widget_set_tooltip_text(l, c->mac);
+            snprintf(t, sizeof t, "%s  %s%s", CLIENT_TITLE(c), c->joined ? bars(c->signal) : "joining…", c->limit ? "  (limited)" : "");
+            GtkWidget *l = wlabel(h, t, 0, 0); { char tip[96]; snprintf(tip, sizeof tip, "%s%s%s  %s", c->kind, *c->kind ? " · " : "", c->ip, c->mac); gtk_widget_set_tooltip_text(l, tip); }
             GtkWidget *bl = gtk_button_new_with_label("Block");
             g_object_set_data_full(G_OBJECT(bl), "a", g_strdup("BLOCK"), g_free); g_object_set_data_full(G_OBJECT(bl), "b", g_strdup(c->mac), g_free); g_object_set_data_full(G_OBJECT(bl), "c", g_strdup("1"), g_free);
             g_signal_connect(bl, "clicked", G_CALLBACK(on_wreq), NULL);

@@ -9,12 +9,16 @@ let controlSocket = "/var/run/rt2570d.sock"
 // MARK: - Control client
 
 struct Network { let ssid: String; let signal: Int; let channel: Int; let secure: Bool }
-/// A device on our access point (CLIENTS reply: client, mac, signal, ip, joined, limit_kbps).
+/// A device on our access point (CLIENTS reply: client, mac, signal, ip, joined, limit_kbps,
+/// name, kind; the last two come from its DHCP request and may be empty).
 struct Client: Equatable {
-    let mac: String, signal: Int, ip: String, joined: Bool, limitKbps: Int
+    let mac: String, signal: Int, ip: String, joined: Bool, limitKbps: Int, name: String, kind: String
+    /// What the menu calls it: its own name, else its address.
+    var title: String { !name.isEmpty ? name : !ip.isEmpty ? ip : mac }
     init?(_ r: [String]) {
         guard r.count >= 5, r[0] == "client" else { return nil }
         mac = r[1]; signal = Int(r[2]) ?? 0; ip = r[3]; joined = r[4] == "1"; limitKbps = r.count > 5 ? Int(r[5]) ?? 0 : 0
+        name = r.count > 6 ? r[6] : ""; kind = r.count > 7 ? r[7] : ""
     }
 }
 /// The newest control protocol this app knows (daemon.c CTL_PROTO).
@@ -380,7 +384,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
         guard let st = status else { return attached ? "off" : "unplugged" }
         let keys = ["proto", "admin", "state", "ssid", "secure", "rate_mode", "opt_adaptive", "opt_shortpre", "opt_hwcrypt", "error", "mode", "ap_ssid"]
         var k = keys.map { st[$0] ?? "" }.joined(separator: "|")
-        k += "|" + clients.map { "\($0.mac),\($0.ip),\($0.joined),\($0.limitKbps),\(bars($0.signal))" }.joined(separator: ";")
+        k += "|" + clients.map { "\($0.mac),\($0.ip),\($0.name),\($0.kind),\($0.joined),\($0.limitKbps),\(bars($0.signal))" }.joined(separator: ";")
         k += "|" + blocked.joined(separator: ",") + "|" + ifaces.map { $0.name }.joined(separator: ",")
         k += "|" + (st["uplink"] ?? "") + "|" + (st["uplink_choice"] ?? "")
         if st["rate_mode"] == "manual" { k += "|" + (st["rate"] ?? "") }
@@ -436,9 +440,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
             if clients.isEmpty { m.addItem(note("No devices yet")) }
             for c in clients {
                 let mac = c.mac, limit = c.limitKbps
-                let i = NSMenuItem(title: c.ip.isEmpty ? mac : c.ip, action: nil, keyEquivalent: "")
+                let i = NSMenuItem(title: c.title, action: nil, keyEquivalent: "")
                 i.image = wifiGlyph(c.signal)
                 let sm = NSMenu()
+                let about = [c.kind, c.name.isEmpty ? "" : c.ip].filter { !$0.isEmpty }.joined(separator: " · ")
+                if !about.isEmpty { sm.addItem(note(about)) }
                 sm.addItem(note(mac))
                 sm.addItem(note(c.joined ? "Signal \(c.signal) dBm" : "Joining…"))
                 sm.addItem(.separator())

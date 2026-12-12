@@ -470,11 +470,12 @@ static void handle_client(int fd, int admin) {
         pthread_mutex_lock(&mu);
         if (ap_mode)
             for (int i = 0; i < AP_MAX_STA; i++) if (A.sta[i].state >= 2) {
-                char ip[20]; dhcpd_ip_of(&DH, A.sta[i].mac, ip, sizeof ip);
+                char ip[20], name[40], kind[16]; dhcpd_ip_of(&DH, A.sta[i].mac, ip, sizeof ip);
+                dhcpd_name_of(&DH, A.sta[i].mac, name, sizeof name, kind, sizeof kind);
                 const uint8_t *m = A.sta[i].mac;
                 ap_policy *pp = ap_policy_of(&A, m);
-                sendf(fd, "client\t" MACF "\t%d\t%s\t%d\t%d\n", MACA(m),
-                      A.sta[i].rssi, ip, A.sta[i].state == 3, pp ? pp->limit_kbps : 0);
+                sendf(fd, "client\t" MACF "\t%d\t%s\t%d\t%d\t%s\t%s\n", MACA(m),
+                      A.sta[i].rssi, ip, A.sta[i].state == 3, pp ? pp->limit_kbps : 0, name, kind);
             }
         for (int i = 0; i < AP_MAX_POLICY; i++) if (A.pol[i].used && A.pol[i].blocked) {
             const uint8_t *m = A.pol[i].mac;
