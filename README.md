@@ -15,7 +15,7 @@ interface.
 | Platform | State |
 |---|---|
 | macOS | Working: station mode, WPA2, speed options, access point with sharing (access point not yet tested on hardware), menu bar app |
-| Linux | **Incomplete.** Builds and runs (tested on Debian 13, arm64, in a VM). The kernel's `rt2500usb` driver normally loads for `13b1:000d`; then `rt2570d` leaves the adapter to it and is a front end to NetworkManager (status, scan, connect, disconnect: tested, including a failed join). With `RT2570_USERSPACE=1`, or without the kernel driver, it drives the chip itself through a TAP interface: scanning and access point beacons tested; joining a WPA2 network and access point clients not yet. No GUI yet. |
+| Linux | **Incomplete.** Builds and runs (tested on Debian 13, arm64, in a VM). The kernel's `rt2500usb` driver normally loads for `13b1:000d`; then `rt2570d` leaves the adapter to it and is a front end to NetworkManager (status, scan, connect, disconnect: tested, including a failed join). With `RT2570_USERSPACE=1`, or without the kernel driver, it drives the chip itself through a TAP interface: scanning and access point beacons tested; joining a WPA2 network and access point clients not yet. Tray app (`rt2570-tray`): tested in XFCE. |
 | Windows | **Incomplete.** Only the tray app (`windows/tray.c`, uncompiled). The driver itself isn't ported: it needs a libusb-win32 backend for Windows 2000, threading without condition variables, and TAP-Windows. |
 
 | Feature | macOS | Linux | Windows |
@@ -26,7 +26,7 @@ interface.
 | TX rates 1–54 Mb/s, adaptive rate, short preamble, hardware CCMP | ✅ | untested | — |
 | Access point: WPA2, DHCP, NAT, device controls | built, untested | untested | — |
 | Kernel-driver front end | n/a | written, untested | — |
-| GUI | ✅ menu bar app | — | tray app, uncompiled |
+| GUI | ✅ menu bar app | tray app, tested in XFCE | tray app, uncompiled |
 
 Measured on macOS: DHCP, DNS, ping and HTTP through the interface; downloads around
 1.1 MB/s and uploads around 1.2 MB/s at 54 Mb/s close to the router.
@@ -75,6 +75,22 @@ Speed Options (off by default, experimental):
   Ralink's driver does, instead of from signal strength alone.
 - **Short Preamble** for 2-11 Mb/s frames and ACKs, when the access point allows it.
 - **Hardware Encryption** lets the chip do CCMP.
+
+### Linux tray app
+
+`rt2570-tray` (built when `libgtk-3-dev` and `libayatana-appindicator3-dev` are installed)
+is the same menu for Linux desktops: networks and joining, Disconnect, Search Again, the
+access point with its devices and internet source, Data Rate and Speed Options, and a
+checkbox that starts the driver (through `pkexec`) or turns it off. It is an AppIndicator
+(StatusNotifierItem), so it appears in KDE Plasma, XFCE, Cinnamon, MATE, LXQt and Budgie,
+and in GNOME with the AppIndicator extension (enabled by default on Ubuntu and Fedora).
+When the kernel driver runs the adapter, the menu says so and offers what works through
+NetworkManager. Icons are SVG, so GTK's SVG loader (`librsvg2-common`) must be installed,
+which every full desktop already has.
+
+```sh
+sudo cmake --install build      # rt2570d, rt2570-tray, icons, a .desktop entry
+```
 
 ### Access point
 
@@ -156,6 +172,7 @@ src/ap.[ch]       802.11 access point: beacons, clients, WPA2 authenticator, pow
 src/dhcpd.[ch]    DHCP server for access point clients
 src/crypto.[ch]   SHA-1, HMAC, PBKDF2, 802.11 PRF, AES-128, key wrap/unwrap, CCM
 src/netif.[ch]    OS interface: macOS feth+BPF, Linux TAP; NAT for access point mode
+linux/tray.c      Linux tray app (GTK 3 + Ayatana AppIndicator); linux/icons
 src/kernel.[ch]   Linux: front end to NetworkManager when the kernel rt2500usb driver has the adapter
 src/daemon.c      rt2570d
 src/scan.c, src/join.c, src/main.c   test tools

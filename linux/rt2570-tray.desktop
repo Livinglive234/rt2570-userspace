@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=USB Wi-Fi
+Comment=Linksys WUSB54G (RT2570) driver and access point
+Exec=rt2570-tray
+Icon=network-wireless
+Categories=Network;System;
+X-GNOME-Autostart-enabled=true

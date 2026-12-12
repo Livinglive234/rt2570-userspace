@@ -147,10 +147,17 @@ static void status(int fd, const char *ifn) {
 static void scan(int fd, const char *ifn) {
     char out[16384], *f[8];
     char *a[] = {"nmcli", "-t", "-f", "SIGNAL,CHAN,SECURITY,SSID", "dev", "wifi", "list", "ifname", (char *)ifn, "--rescan", "yes", NULL};
+    /* one line per access point; list each network once (nmcli sorts strongest first) */
+    char seen[64][33]; int ns = 0;
     if (run(a, out, sizeof out) == 0)
-        for (char *l = strtok(out, "\n"); l; l = strtok(NULL, "\n"))
-            if (split_fields(l, f, 8) >= 4 && f[3][0])
-                sendf(fd, "net\t%d\t%d\t%d\t%s\n", pct_to_dbm(atoi(f[0])), atoi(f[1]), f[2][0] && strcmp(f[2], "--") != 0, f[3]);
+        for (char *l = strtok(out, "\n"); l; l = strtok(NULL, "\n")) {
+            if (split_fields(l, f, 8) < 4 || !f[3][0]) continue;
+            int dup = 0;
+            for (int i = 0; i < ns && !dup; i++) dup = !strcmp(seen[i], f[3]);
+            if (dup) continue;
+            if (ns < 64) snprintf(seen[ns++], 33, "%s", f[3]);
+            sendf(fd, "net\t%d\t%d\t%d\t%s\n", pct_to_dbm(atoi(f[0])), atoi(f[1]), f[2][0] && strcmp(f[2], "--") != 0, f[3]);
+        }
     sendf(fd, "END\n");
 }
 
