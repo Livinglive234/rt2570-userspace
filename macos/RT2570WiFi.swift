@@ -65,13 +65,136 @@ enum Daemon {
 }
 
 func bars(_ dbm: Int) -> Int { dbm >= -60 ? 3 : dbm >= -72 ? 2 : 1 }
-func wifiSymbol(_ dbm: Int?) -> String {
-    guard let d = dbm else { return "wifi.slash" }
-    return ["wifi.slash", "wifi.low", "wifi.medium", "wifi"][bars(d)]   // "wifi" = full strength
+
+/// Wi-Fi glyph with 1-3 bars lit (macOS 13+ dims the unlit bars like the system menu).
+func wifiGlyph(_ dbm: Int?, size: CGFloat = 13, weight: NSFont.Weight = .semibold) -> NSImage? {
+    let cfg = NSImage.SymbolConfiguration(pointSize: size, weight: weight)
+    guard let d = dbm else { return NSImage(systemSymbolName: "wifi.slash", accessibilityDescription: nil)?.withSymbolConfiguration(cfg) }
+    if #available(macOS 13, *) {
+        return NSImage(systemSymbolName: "wifi", variableValue: Double(bars(d)) / 3, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+    }
+    return NSImage(systemSymbolName: ["wifi", "wifi", "wifi", "wifi"][bars(d)], accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
 }
+
+/// Menu bar icon: the Wi-Fi glyph plus a small upright USB stick to its right, so it
+/// can't be mistaken for the system Wi-Fi menu. Template image, so it follows the menu bar.
+func statusIcon(signal: Int?, running: Bool) -> NSImage {
+    let name: String
+    var glyph: NSImage?
+    if !running { name = "wifi.exclamationmark"; glyph = NSImage(systemSymbolName: name, accessibilityDescription: nil) }
+    else { glyph = wifiGlyph(signal, size: 14, weight: .medium) }
+    glyph = glyph?.withSymbolConfiguration(.init(pointSize: 14, weight: .medium))
+    let gs = glyph?.size ?? NSSize(width: 18, height: 14)
+    let size = NSSize(width: gs.width + 6, height: 18)
+    let img = NSImage(size: size, flipped: false) { _ in
+        glyph?.draw(in: NSRect(x: 0, y: (18 - gs.height) / 2, width: gs.width, height: gs.height))
+        NSColor.black.setFill()
+        let x = gs.width + 1.5
+        NSBezierPath(roundedRect: NSRect(x: x, y: 2, width: 4, height: 6.5), xRadius: 1, yRadius: 1).fill()   // stick body
+        NSBezierPath(rect: NSRect(x: x + 0.75, y: 8.5, width: 2.5, height: 2.5)).fill()                      // plug
+        return true
+    }
+    img.isTemplate = true
+    img.accessibilityDescription = "USB Wi-Fi"
+    return img
+}
+
 func rateText(_ units: Int) -> String {
     units == 11 ? "5.5 Mb/s" : "\(units / 2) Mb/s"
 }
+
+// MARK: - Menu views styled after the system Wi-Fi menu
+
+/// A network row: round icon (accent-filled when it's the current network), name,
+/// optional detail line, lock on the right. Highlights on hover and runs `onClick`.
+final class NetworkRow: NSView {
+    let onClick: () -> Void
+    let active: Bool
+    var hover = false { didSet { needsDisplay = true } }
+
+    init(name: String, detail: String?, signal: Int?, active: Bool, secure: Bool, width: CGFloat, onClick: @escaping () -> Void) {
+        self.onClick = onClick; self.active = active
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: detail == nil ? 36 : 44))
+        let h = frame.height
+        let icon = NSImageView(frame: NSRect(x: 21, y: (h - 26) / 2 + 1, width: 26, height: 26))
+        icon.image = wifiGlyph(signal); icon.imageScaling = .scaleNone
+        icon.contentTintColor = active ? .white : .labelColor
+        addSubview(icon)
+        let title = NSTextField(labelWithString: name)
+        title.font = .systemFont(ofSize: 13); title.lineBreakMode = .byTruncatingTail
+        let ty: CGFloat = detail == nil ? (h - 17) / 2 : h / 2 - 1
+        title.frame = NSRect(x: 57, y: ty, width: width - 57 - 36, height: 17)
+        addSubview(title)
+        if let d = detail {
+            let sub = NSTextField(labelWithString: d)
+            sub.font = .systemFont(ofSize: 11); sub.textColor = .secondaryLabelColor; sub.lineBreakMode = .byTruncatingTail
+            sub.frame = NSRect(x: 57, y: h / 2 - 15, width: width - 57 - 36, height: 14)
+            addSubview(sub)
+        }
+        if secure {
+            let lock = NSImageView(frame: NSRect(x: width - 34, y: (h - 16) / 2, width: 16, height: 16))
+            lock.image = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: "Secured")?
+                .withSymbolConfiguration(.init(pointSize: 11, weight: .regular))
+            lock.contentTintColor = .tertiaryLabelColor
+            addSubview(lock)
+        }
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+        setAccessibilityRole(.menuItem); setAccessibilityLabel(name)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ r: NSRect) {
+        if hover || enclosingMenuItem?.isHighlighted == true {
+            NSColor.labelColor.withAlphaComponent(0.1).setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 5, dy: 1), xRadius: 6, yRadius: 6).fill()
+        }
+        (active ? NSColor.controlAccentColor : NSColor.labelColor.withAlphaComponent(0.12)).setFill()
+        NSBezierPath(ovalIn: NSRect(x: 18, y: (bounds.height - 32) / 2, width: 32, height: 32)).fill()
+    }
+    override func mouseEntered(with e: NSEvent) { hover = true }
+    override func mouseExited(with e: NSEvent) { hover = false }
+    override func mouseUp(with e: NSEvent) {
+        enclosingMenuItem?.menu?.cancelTracking()
+        DispatchQueue.main.async(execute: onClick)
+    }
+}
+
+/// Top row: bold title with an on/off switch, like "Wi-Fi" in the system menu.
+/// Here the switch starts and stops the adapter driver.
+final class HeaderRow: NSView {
+    let onToggle: (Bool) -> Void
+    init(title: String, on: Bool, width: CGFloat, onToggle: @escaping (Bool) -> Void) {
+        self.onToggle = onToggle
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: 38))
+        let t = NSTextField(labelWithString: title)
+        t.font = .boldSystemFont(ofSize: 13)
+        t.frame = NSRect(x: 18, y: 10, width: width - 90, height: 18)
+        addSubview(t)
+        let sw = NSSwitch()
+        sw.state = on ? .on : .off
+        sw.target = self; sw.action = #selector(flip(_:))
+        sw.sizeToFit()
+        sw.frame.origin = NSPoint(x: width - sw.frame.width - 14, y: (38 - sw.frame.height) / 2)
+        sw.setAccessibilityLabel("Adapter driver")
+        addSubview(sw)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    @objc func flip(_ s: NSSwitch) {
+        enclosingMenuItem?.menu?.cancelTracking()
+        let on = s.state == .on
+        DispatchQueue.main.async { self.onToggle(on) }
+    }
+}
+
+func viewItem(_ v: NSView) -> NSMenuItem { let i = NSMenuItem(); i.view = v; return i }
+func sectionHeader(_ t: String) -> NSMenuItem {
+    if #available(macOS 14, *) { return NSMenuItem.sectionHeader(title: t) }
+    let i = NSMenuItem(title: t, action: nil, keyEquivalent: ""); i.isEnabled = false; return i
+}
+func note(_ t: String) -> NSMenuItem {
+    let i = NSMenuItem(title: t, action: nil, keyEquivalent: ""); i.isEnabled = false; return i
+}
+
 let rates = [0, 2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108]
 
 // MARK: - App
@@ -130,14 +253,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
 
     func updateIcon() {
         let sig = connected ? Int(status?["signal"] ?? "") : nil
-        let name = status == nil ? "wifi.exclamationmark" : wifiSymbol(sig)
-        let img = NSImage(systemSymbolName: name, accessibilityDescription: "RT2570 Wi-Fi")
-            ?? NSImage(systemSymbolName: "wifi", accessibilityDescription: "RT2570 Wi-Fi")
-        img?.isTemplate = true
-        item.button?.image = img
+        item.button?.image = statusIcon(signal: sig, running: status != nil)
         item.button?.appearsDisabled = !connected
-        item.button?.toolTip = status == nil ? "RT2570 driver not running"
-            : connected ? "RT2570: \(currentSSID)" : "RT2570: \(status?["state"] ?? "")"
+        item.button?.toolTip = status == nil ? "USB Wi-Fi: driver off"
+            : connected ? "USB Wi-Fi: \(currentSSID)" : "USB Wi-Fi: \(status?["state"] ?? "")"
     }
 
     // MARK: Menu
@@ -147,48 +266,44 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
     func menuDidClose(_ m: NSMenu) { menuOpen = false }
     func menuNeedsUpdate(_ m: NSMenu) { rebuild(m) }
 
+    let menuWidth: CGFloat = 300
+
     func rebuild(_ m: NSMenu) {
         m.removeAllItems()
-        func header(_ t: String) { let i = NSMenuItem(title: t, action: nil, keyEquivalent: ""); i.isEnabled = false; m.addItem(i) }
+        m.minimumWidth = menuWidth
+        m.addItem(viewItem(HeaderRow(title: "USB Wi-Fi", on: status != nil, width: menuWidth) { [weak self] on in
+            if on { self?.startDriver() } else { self?.stopDriver() }
+        }))
         guard let st = status else {
-            header("RT2570 Wi-Fi: driver not running")
+            m.addItem(note("Turn on to start the WUSB54G driver."))
             m.addItem(.separator())
-            add(m, "Start Driver…", #selector(startDriver))
-            m.addItem(.separator())
-            add(m, "Quit", #selector(quit), key: "q")
+            add(m, "Quit USB Wi-Fi", #selector(quit), key: "q")
             return
         }
         let state = st["state"] ?? ""
-        if connected {
-            header("Connected to \(currentSSID)")
-            header("\(st["signal"] ?? "?") dBm · ch \(st["channel"] ?? "?") · \(rateText(Int(st["rate"] ?? "") ?? 0))\((st["ip"] ?? "").isEmpty ? "" : " · \(st["ip"]!)")")
-        } else if state == "connecting" {
-            header("Connecting to \(currentSSID)…")
-            if let e = st["error"], !e.isEmpty { header(e) }
-        } else {
-            header("RT2570 Wi-Fi: not connected")
+        if state == "connected" || state == "connecting" {
+            var detail: String
+            if connected {
+                detail = rateText(Int(st["rate"] ?? "") ?? 0)
+                if let ip = st["ip"], !ip.isEmpty { detail += " · " + ip }
+            } else {
+                detail = "Connecting…"
+                if let e = st["error"], !e.isEmpty { detail = e }
+            }
+            m.addItem(viewItem(NetworkRow(name: currentSSID, detail: detail, signal: connected ? Int(st["signal"] ?? "") : nil,
+                                          active: true, secure: st["secure"] == "1", width: menuWidth) { [weak self] in self?.showWindow() }))
         }
+        let others = networks.filter { !(state != "idle" && $0.ssid == currentSSID) }
         m.addItem(.separator())
-        header(scanning && networks.isEmpty ? "Scanning…" : "Networks")
-        var list = networks
-        if connected && !list.contains(where: { $0.ssid == currentSSID }) {
-            list.insert(Network(ssid: currentSSID, signal: Int(st["signal"] ?? "") ?? -70,
-                                channel: Int(st["channel"] ?? "") ?? 0, secure: st["secure"] == "1"), at: 0)
+        m.addItem(sectionHeader(scanning && others.isEmpty ? "Searching…" : "Nearby Networks"))
+        for n in others.prefix(16) {
+            m.addItem(viewItem(NetworkRow(name: n.ssid, detail: nil, signal: n.signal, active: false, secure: n.secure,
+                                          width: menuWidth) { [weak self] in self?.join(n.ssid) }))
         }
-        for n in list.prefix(20) {
-            let i = NSMenuItem(title: n.ssid, action: #selector(pick(_:)), keyEquivalent: "")
-            i.target = self; i.representedObject = n.ssid
-            i.state = (state != "idle" && n.ssid == currentSSID) ? .on : .off
-            i.image = NSImage(systemSymbolName: wifiSymbol(n.signal), accessibilityDescription: nil)
-            if n.secure { i.toolTip = "WPA2 · ch \(n.channel) · \(n.signal) dBm" }
-            else { i.toolTip = "Open · ch \(n.channel) · \(n.signal) dBm" }
-            if n.secure { i.title = n.ssid + "  🔒" }
-            m.addItem(i)
-        }
-        if connected { header("Disconnect to scan for other networks") }
-        else { add(m, "Scan Again", #selector(scanAgain)) }
+        if others.isEmpty && !scanning { m.addItem(note(connected ? "Disconnect to search for networks" : "No networks found")) }
+        if !connected { add(m, "Search Again", #selector(scanAgain)) }
         m.addItem(.separator())
-        if state != "idle" { add(m, "Disconnect", #selector(disconnect)) }
+        if state != "idle" { add(m, "Disconnect from \(currentSSID)", #selector(disconnect)) }
         let rm = NSMenu()
         let cur = st["rate_mode"] == "manual" ? Int(st["rate"] ?? "") ?? 0 : 0
         for r in rates {
@@ -205,13 +320,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
             om.addItem(i)
         }
         om.addItem(.separator())
-        let note = NSMenuItem(title: "Experimental. Short Preamble and Hardware Encryption reconnect.", action: nil, keyEquivalent: "")
-        note.isEnabled = false; om.addItem(note)
+        om.addItem(note("Short Preamble and Hardware Encryption reconnect."))
         let oi = NSMenuItem(title: "Speed Options", action: nil, keyEquivalent: ""); oi.submenu = om; m.addItem(oi)
-        add(m, "Status Window…", #selector(showWindow))
         m.addItem(.separator())
-        add(m, "Stop Driver", #selector(stopDriver))
-        add(m, "Quit", #selector(quit), key: "q")
+        add(m, "USB Wi-Fi Details…", #selector(showWindow))
+        add(m, "Quit USB Wi-Fi", #selector(quit), key: "q")
     }
 
     func add(_ m: NSMenu, _ t: String, _ s: Selector, key: String = "") {
@@ -304,7 +417,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
         if window == nil {
             let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 520),
                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-            w.title = "RT2570 Wi-Fi"; w.isReleasedWhenClosed = false
+            w.title = "USB Wi-Fi"; w.isReleasedWhenClosed = false
             let grid = NSGridView()
             for (k, label) in rows {
                 let l = NSTextField(labelWithString: label + ":"); l.alignment = .right; l.textColor = .secondaryLabelColor
