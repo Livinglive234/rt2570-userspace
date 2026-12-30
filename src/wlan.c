@@ -172,10 +172,11 @@ static int build_key_msg(uint8_t *e, uint8_t ver, uint16_t info, const uint8_t *
 
 int wlan_verify_mic(uint8_t *e, int len, const uint8_t *kck) {
     uint8_t got[16], mic[20];
+    if (len < 99) return -1;                           /* shorter than an EAPOL-Key frame */
     memcpy(got, e + 81, 16); memset(e + 81, 0, 16);
     hmac_sha1(kck, 16, e, len, mic);
     memcpy(e + 81, got, 16);
-    return memcmp(got, mic, 16) ? -1 : 0;
+    return ct_equal(got, mic, 16) ? 0 : -1;
 }
 
 /* Unencrypted EAPOL to the AP (only used before keys are installed). */
@@ -239,12 +240,14 @@ int wlan_ccmp_decrypt(const uint8_t *g, int len, const uint8_t key[16], uint8_t 
     return ccm_decrypt(key, nonce, aad, alen, ch + 8, *ptlen, g + len - 8, pt);
 }
 
-static int extract_gtk(wlan_link *l, const uint8_t *e) {
+/* e is an EAPOL-Key frame of elen bytes whose MIC was checked. */
+static int extract_gtk(wlan_link *l, const uint8_t *e, int elen) {
     int kdlen = e[97] << 8 | e[98];
     uint8_t kd[512];
-    if (kdlen < 24 || kdlen > (int)sizeof kd || aes_unwrap(l->ptk + 16, e + 99, kdlen, kd)) return -1;
+    if (kdlen < 24 || kdlen > (int)sizeof kd || 99 + kdlen > elen || aes_unwrap(l->ptk + 16, e + 99, kdlen, kd)) return -1;
     for (int i = 0; i + 2 <= kdlen - 8; ) {
         uint8_t id = kd[i], len = kd[i+1];
+        if (i + 2 + len > kdlen - 8) break;             /* element runs past the key data */
         if (id == 0xdd && len == 0) break;
         if (id == 0xdd && len == 22 && !memcmp(kd + i + 2, "\x00\x0f\xac\x01", 4)) {
             l->gtkid = kd[i+6] & 3; memcpy(l->gtk, kd + i + 8, 16); l->rx_pn_gc = 0;
@@ -309,7 +312,7 @@ static int four_way(wlan_link *l) {
     int elen = 4 + (e[2] << 8 | e[3]);
     if (elen > len || wlan_verify_mic(e, elen, l->ptk) || memcmp(e + 17, anonce, 32)) { LOG("message 3 failed checks\n"); return -1; }
     memcpy(l->replay, e + 9, 8);
-    if (extract_gtk(l, e)) { LOG("no CCMP group key in message 3\n"); return -1; }
+    if (extract_gtk(l, e, elen)) { LOG("no CCMP group key in message 3\n"); return -1; }
     mlen = build_key_msg(m, l->eapol_ver, 0x0002 | EK_PAIRWISE | EK_MIC | EK_SECURE, l->replay, NULL, NULL, 0, l->ptk);
     send_eapol_plain(l, m, mlen);
     l->tx_pn = 1; l->rx_pn_uc = 0; l->keys = 1;
@@ -396,7 +399,7 @@ static int handle_protected_eapol(wlan_link *l, uint8_t *e, int len) {
     if (!(info & EK_ACK) || !(info & EK_MIC) || wlan_verify_mic(e, elen, l->ptk)) return 0;
     if (memcmp(e + 9, l->replay, 8) <= 0) return 0;     /* replayed */
     memcpy(l->replay, e + 9, 8);
-    if (extract_gtk(l, e)) { LOG("group re-key: bad key data\n"); return 0; }
+    if (extract_gtk(l, e, elen)) { LOG("group re-key: bad key data\n"); return 0; }
     uint8_t m[200];
     int mlen = build_key_msg(m, l->eapol_ver, 0x0002 | EK_MIC | EK_SECURE, l->replay, NULL, NULL, 0, l->ptk);
     uint8_t p[300]; memcpy(p, LLC_EAPOL, 8); memcpy(p + 8, m, mlen);

@@ -240,3 +240,9 @@ int ccm_decrypt(const uint8_t key[16], const uint8_t nonce[13], const uint8_t *a
     for (int i = 0; i < 8; i++) diff |= (uint8_t)(mic[i] ^ tag[i] ^ s0[i]);
     return diff ? -1 : 0;
 }
+
+int ct_equal(const void *a, const void *b, size_t n) {
+    const volatile uint8_t *x = a, *y = b; uint8_t d = 0;
+    for (size_t i = 0; i < n; i++) d |= x[i] ^ y[i];
+    return d == 0;
+}

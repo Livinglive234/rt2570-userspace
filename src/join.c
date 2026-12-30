@@ -155,10 +155,11 @@ static int build_key_msg(uint8_t *e, uint8_t ver, uint16_t info, const uint8_t *
 
 static int verify_mic(uint8_t *e, int len, const uint8_t *kck) {
     uint8_t got[16], mic[20];
+    if (len < 99) return -1;
     memcpy(got, e + 81, 16); memset(e + 81, 0, 16);
     hmac_sha1(kck, 16, e, len, mic);
     memcpy(e + 81, got, 16);
-    return memcmp(got, mic, 16) ? -1 : 0;
+    return ct_equal(got, mic, 16) ? 0 : -1;
 }
 
 static int ccmp_decrypt_frame(const uint8_t *g, int len, const uint8_t key[16], uint8_t *pt, int *ptlen) {
@@ -274,12 +275,13 @@ static int wpa2_handshake(rt2570 *d, const target *t, const uint8_t pmk[32]) {
     /* Unwrap key data: find GTK KDE (dd len 00-0f-ac 01) */
     int kdlen = e[97] << 8 | e[98];
     uint8_t kd[256], gtk[32]; int gtklen = 0, gtkid = 0;
-    if (kdlen < 24 || kdlen > 256 + 8 || aes_unwrap(kek, e + 99, kdlen, kd)) {
+    if (kdlen < 24 || kdlen > 256 + 8 || 99 + kdlen > elen || aes_unwrap(kek, e + 99, kdlen, kd)) {
         fprintf(stderr, "Key data unwrap failed\n"); return -1;
     }
     for (int i = 0; i + 2 <= kdlen - 8; ) {
         uint8_t id = kd[i], l = kd[i+1];
         if (id == 0xdd && l == 0) break;              /* padding */
+        if (i + 2 + l > kdlen - 8) break;             /* element runs past the key data */
         if (id == 0xdd && l >= 6 && !memcmp(kd + i + 2, "\x00\x0f\xac\x01", 4)) {
             gtkid = kd[i+6] & 3; gtklen = l - 6; if (gtklen > 32) gtklen = 32;
             memcpy(gtk, kd + i + 8, gtklen);
