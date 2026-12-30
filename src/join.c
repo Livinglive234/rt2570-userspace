@@ -96,18 +96,7 @@ static int wait_mgmt(rt2570 *d, const target *t, uint8_t fc0, uint8_t *out, int 
 #define EK_PAIRWISE 0x0008
 #define EK_ENC   0x1000
 
-static void rand_bytes(uint8_t *b, size_t n) {
-    /* Nonce randomness: hash of time + counter + stack address. Fine for a test
-     * tool; the full driver should use the OS RNG (getentropy / CryptGenRandom). */
-    static uint32_t ctr; uint8_t seed[64], h[20]; size_t off = 0;
-    while (off < n) {
-        long t = now_ms(); ctr++;
-        memcpy(seed, &t, sizeof t); memcpy(seed + 16, &ctr, 4);
-        void *sp = &seed; memcpy(seed + 24, &sp, sizeof sp);
-        sha1(seed, sizeof seed, h);
-        size_t k = n - off < 20 ? n - off : 20; memcpy(b + off, h, k); off += k;
-    }
-}
+static void rand_bytes(uint8_t *b, size_t n) { os_random(b, n); }
 
 /* Receive the next EAPOL frame from the AP. Returns its length, 0 on timeout. */
 static int recv_eapol(rt2570 *d, const target *t, uint8_t *out, size_t outsz, unsigned ms) {

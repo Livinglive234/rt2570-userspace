@@ -18,6 +18,9 @@ void aes128_decrypt(const aes128 *c, const uint8_t in[16], uint8_t out[16]);
 
 /* RFC 3394 AES key unwrap. in has n+8 bytes; out gets n bytes. Returns 0 if IV checks out. */
 /* 1 if the n bytes at a and b are equal; time doesn't depend on where they differ. */
+/* Fill b with n bytes from the operating system's RNG. Exits the program if it can't:
+ * nonces and keys must never come from anything weaker. */
+void os_random(uint8_t *b, size_t n);
 int ct_equal(const void *a, const void *b, size_t n);
 int aes_unwrap(const uint8_t kek[16], const uint8_t *in, size_t inlen, uint8_t *out);
 

@@ -6,7 +6,6 @@
 #include <time.h>
 #ifdef _WIN32
 #include <windows.h>
-#include <wincrypt.h>
 static CRITICAL_SECTION tx_lock; static int tx_lock_init;
 static void lock(void)   { if (!tx_lock_init) { InitializeCriticalSection(&tx_lock); tx_lock_init = 1; } EnterCriticalSection(&tx_lock); }
 static void unlock(void) { LeaveCriticalSection(&tx_lock); }
@@ -30,25 +29,7 @@ long wlan_now_ms(void) {
 #endif
 }
 
-void wlan_rand(uint8_t *b, unsigned n) {
-#ifdef _WIN32
-    HCRYPTPROV p;
-    if (CryptAcquireContextA(&p, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT)) {
-        CryptGenRandom(p, n, b); CryptReleaseContext(p, 0); return;
-    }
-#else
-    FILE *f = fopen("/dev/urandom", "rb");
-    if (f) { size_t got = fread(b, 1, n, f); fclose(f); if (got == n) return; }
-#endif
-    /* last resort */
-    static uint32_t ctr; uint8_t seed[32], h[20]; unsigned off = 0;
-    while (off < n) {
-        long t = wlan_now_ms(); ctr++;
-        memcpy(seed, &t, sizeof t); memcpy(seed + 16, &ctr, 4);
-        sha1(seed, sizeof seed, h);
-        unsigned k = n - off < 20 ? n - off : 20; memcpy(b + off, h, k); off += k;
-    }
-}
+void wlan_rand(uint8_t *b, unsigned n) { os_random(b, n); }
 
 static void mgmt_hdr(uint8_t *f, uint8_t fc0, const uint8_t *da, const uint8_t *sa, const uint8_t *bssid) {
     f[0] = fc0; f[1] = 0; f[2] = 0x3a; f[3] = 0x01;

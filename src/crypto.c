@@ -1,5 +1,11 @@
 #include "crypto.h"
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <wincrypt.h>
+#endif
 
 /* ---------------- SHA-1 ---------------- */
 #define ROL(x, n) (((x) << (n)) | ((x) >> (32 - (n))))
@@ -245,4 +251,20 @@ int ct_equal(const void *a, const void *b, size_t n) {
     const volatile uint8_t *x = a, *y = b; uint8_t d = 0;
     for (size_t i = 0; i < n; i++) d |= x[i] ^ y[i];
     return d == 0;
+}
+
+void os_random(uint8_t *b, size_t n) {
+#ifdef _WIN32
+    HCRYPTPROV p;
+    if (CryptAcquireContextA(&p, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT)) {
+        BOOL ok = CryptGenRandom(p, (DWORD)n, b);
+        CryptReleaseContext(p, 0);
+        if (ok) return;
+    }
+#else
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (f) { size_t got = fread(b, 1, n, f); fclose(f); if (got == n) return; }
+#endif
+    fprintf(stderr, "No random numbers from the operating system: stopping\n");
+    abort();
 }
