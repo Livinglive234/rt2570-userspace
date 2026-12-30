@@ -139,7 +139,8 @@ int wlan_scan(rt2570 *d, wlan_bss *out, int max, unsigned dwell_ms) {
     return n;
 }
 
-static int wait_mgmt(wlan_link *l, uint8_t fc0, uint8_t *out, int *olen, unsigned ms) {
+/* Copies the next fc0 frame from our AP into out (outsz bytes); larger frames are skipped. */
+static int wait_mgmt(wlan_link *l, uint8_t fc0, uint8_t *out, size_t outsz, int *olen, unsigned ms) {
     static uint8_t buf[RX_BUF]; long until = wlan_now_ms() + ms;
     while (wlan_now_ms() < until) {
         rt_rx rx; int r = rt_recv(l->d, buf, &rx, 50);
@@ -147,6 +148,7 @@ static int wait_mgmt(wlan_link *l, uint8_t fc0, uint8_t *out, int *olen, unsigne
         if (r == 0 || rx.crc_err || rx.len < 28) continue;
         const uint8_t *f = rx.data;
         if (f[0] != fc0 || memcmp(f + 4, l->d->mac, 6) || memcmp(f + 10, l->bssid, 6)) continue;
+        if (rx.len - 4 > (int)outsz) continue;
         *olen = rx.len - 4; memcpy(out, f, *olen);
         return 1;
     }
@@ -331,9 +333,9 @@ int wlan_join(wlan_link *l) {
         mgmt_hdr(f, 0xb0, l->bssid, l->d->mac, l->bssid);
         n = 24; f[n++] = 0; f[n++] = 0; f[n++] = 1; f[n++] = 0; f[n++] = 0; f[n++] = 0;
         send_locked(l, f, n, RATE_1M, 1);
-        if ((r = wait_mgmt(l, 0xb0, resp, &rl, 300)) == 1) break;
+        if ((r = wait_mgmt(l, 0xb0, resp, sizeof resp, &rl, 300)) == 1) break;
     }
-    if (r != 1 || (resp[28] | resp[29] << 8)) { LOG("authentication failed\n"); return -1; }
+    if (r != 1 || rl < 30 || (resp[28] | resp[29] << 8)) { LOG("authentication failed\n"); return -1; }
 
     for (int tries = 0; tries < 5; tries++) {
         mgmt_hdr(f, 0x00, l->bssid, l->d->mac, l->bssid); n = 24;
@@ -346,9 +348,9 @@ int wlan_join(wlan_link *l) {
         if (l->nrates > 8) { f[n++] = 50; f[n++] = (uint8_t)(l->nrates - 8); memcpy(f + n, l->rates + 8, l->nrates - 8); n += l->nrates - 8; }
         if (l->rsn) { memcpy(f + n, RSN_IE, sizeof RSN_IE); n += sizeof RSN_IE; }
         send_locked(l, f, n, RATE_1M, 1);
-        if ((r = wait_mgmt(l, 0x10, resp, &rl, 400)) == 1) break;
+        if ((r = wait_mgmt(l, 0x10, resp, sizeof resp, &rl, 400)) == 1) break;
     }
-    if (r != 1 || (resp[26] | resp[27] << 8)) { LOG("association failed\n"); return -1; }
+    if (r != 1 || rl < 30 || (resp[26] | resp[27] << 8)) { LOG("association failed\n"); return -1; }
     LOG("Associated, AID %u\n", (resp[28] | resp[29] << 8) & 0x3fff);
 
     if (l->rsn && four_way(l)) return -1;
