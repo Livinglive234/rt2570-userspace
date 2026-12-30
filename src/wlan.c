@@ -287,7 +287,7 @@ static int four_way(wlan_link *l) {
     }
     if (!len) { LOG("no EAPOL message 1\n"); return -1; }
     if ((e[6] & 7) != 2) { LOG("unsupported key descriptor version %d\n", e[6] & 7); return -1; }
-    memcpy(anonce, e + 17, 32); l->eapol_ver = e[0]; memcpy(l->replay, e + 9, 8);
+    memcpy(anonce, e + 17, 32); memcpy(l->anonce, anonce, 32); l->eapol_ver = e[0]; memcpy(l->replay, e + 9, 8);
     wlan_rand(snonce, 32);
     uint8_t data[76]; int c = memcmp(l->bssid, l->d->mac, 6) < 0;
     memcpy(data, c ? l->bssid : l->d->mac, 6); memcpy(data + 6, c ? l->d->mac : l->bssid, 6);
@@ -458,9 +458,15 @@ int wlan_poll(wlan_link *l, uint8_t *eth, int *len, unsigned timeout_ms) {
         } else {
             if (l->rsn) {
                 /* only EAPOL may arrive unencrypted on an RSN link (repeated 4-way 3/4) */
-                if (flen - h >= 8 + 99 && !memcmp(g + h, LLC_EAPOL, 8) && !group) {
-                    const uint8_t *k = g + h + 8;
-                    if ((k[6] & EK_INSTALL) && memcmp(k + 9, l->replay, 8) > 0) {
+                if (flen - h >= 8 + 99 && !memcmp(g + h, LLC_EAPOL, 8) && !group && flen - h - 8 <= 600) {
+                    /* Only a genuine message 3 (right MIC, same ANonce) may move the replay
+                     * counter: a spoofed one could otherwise set it so high that every
+                     * real group rekey is refused. */
+                    uint8_t k[600]; int kn = flen - h - 8, elen;
+                    memcpy(k, g + h + 8, kn);
+                    elen = 4 + (k[2] << 8 | k[3]);
+                    if ((k[6] & EK_INSTALL) && elen <= kn && !wlan_verify_mic(k, elen, l->ptk) &&
+                        !memcmp(k + 17, l->anonce, 32) && memcmp(k + 9, l->replay, 8) > 0) {
                         uint8_t m[200]; memcpy(l->replay, k + 9, 8);
                         int mlen = build_key_msg(m, l->eapol_ver, 0x0002 | EK_PAIRWISE | EK_MIC | EK_SECURE, l->replay, NULL, NULL, 0, l->ptk);
                         send_eapol_plain(l, m, mlen);
