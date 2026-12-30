@@ -627,7 +627,9 @@ static GtkWidget *win, *win_box;
 
 static GtkWidget *wlabel(GtkWidget *box, const char *text, int dim, int bold) {
     GtkWidget *l = gtk_label_new(text);
-    gtk_label_set_xalign(GTK_LABEL(l), 0); gtk_label_set_ellipsize(GTK_LABEL(l), PANGO_ELLIPSIZE_END);
+    gtk_label_set_xalign(GTK_LABEL(l), 0);
+    if (strlen(text) > 44) { gtk_label_set_line_wrap(GTK_LABEL(l), TRUE); gtk_label_set_max_width_chars(GTK_LABEL(l), 44); }
+    else gtk_label_set_ellipsize(GTK_LABEL(l), PANGO_ELLIPSIZE_END);   /* names: shorten */
     if (dim) gtk_style_context_add_class(gtk_widget_get_style_context(l), "dim-label");
     if (bold) { PangoAttrList *a = pango_attr_list_new(); pango_attr_list_insert(a, pango_attr_weight_new(PANGO_WEIGHT_BOLD)); gtk_label_set_attributes(GTK_LABEL(l), a); pango_attr_list_unref(a); }
     gtk_box_pack_start(GTK_BOX(box), l, FALSE, FALSE, 0);
