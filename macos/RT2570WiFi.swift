@@ -450,6 +450,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDat
                 sm.addItem(.separator())
                 addMac(sm, "Disconnect", #selector(kickDevice(_:)), mac)
                 addMac(sm, "Block", #selector(blockDevice(_:)), mac)
+                sm.addItem(note("Blocking goes by device address. To keep someone"))
+                sm.addItem(note("out for good, change the access point's password."))
                 sm.addItem(.separator())
                 sm.addItem(sectionHeader("Speed Limit"))
                 for (kbps, t) in [(0, "No Limit"), (256, "256 kb/s"), (1000, "1 Mb/s"), (2000, "2 Mb/s"), (5000, "5 Mb/s"), (10000, "10 Mb/s")] {

@@ -536,6 +536,7 @@ static void rebuild(void) {
             label_item(sm, c->mac);
             admin_only(action(sm, "Disconnect", G_CALLBACK(on_simple), "KICK", c->mac, NULL));
             admin_only(action(sm, "Block", G_CALLBACK(on_simple), "BLOCK", c->mac, "1"));
+            label_item(sm, "Blocking goes by device address. To keep someone out for good, change the password.");
             sep(sm); label_item(sm, "Speed Limit");
             static const int lim[] = {0, 256, 1000, 2000, 5000, 10000};
             static const char *lt[] = {"No Limit", "256 kb/s", "1 Mb/s", "2 Mb/s", "5 Mb/s", "10 Mb/s"};
@@ -721,6 +722,7 @@ static void window_refresh(void) {
             gtk_box_pack_end(GTK_BOX(h), bl, FALSE, FALSE, 0); gtk_box_pack_end(GTK_BOX(h), k, FALSE, FALSE, 0);
             gtk_box_pack_start(GTK_BOX(b), h, FALSE, FALSE, 0);
         }
+        wlabel(b, "Blocking goes by device address. To keep someone out for good, change the access point's password.", 1, 0);
         wlabel(b, "Speed limits, blocked devices and the internet source are in the tray menu.", 1, 0);
         wsep(b);
         gtk_widget_set_sensitive(wbutton(b, "Stop Access Point", G_CALLBACK(on_wreq), "AP_STOP", NULL, NULL), is_admin());
