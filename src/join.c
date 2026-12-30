@@ -110,7 +110,7 @@ static void rand_bytes(uint8_t *b, size_t n) {
 }
 
 /* Receive the next EAPOL frame from the AP. Returns its length, 0 on timeout. */
-static int recv_eapol(rt2570 *d, const target *t, uint8_t *out, unsigned ms) {
+static int recv_eapol(rt2570 *d, const target *t, uint8_t *out, size_t outsz, unsigned ms) {
     static uint8_t buf[RX_BUF]; long until = now_ms() + ms;
     while (now_ms() < until) {
         rt_rx rx; if (rt_recv(d, buf, &rx, 50) != 1 || rx.crc_err) continue;
@@ -120,8 +120,12 @@ static int recv_eapol(rt2570 *d, const target *t, uint8_t *out, unsigned ms) {
         if (g[1] & 0x40) continue;                     /* protected: not EAPOL */
         int h = (g[0] & 0x80) ? 26 : 24;
         if (len < h + 8 + 99 || memcmp(g + h, "\xaa\xaa\x03\x00\x00\x00\x88\x8e", 8)) continue;
-        memcpy(out, g + h + 8, len - h - 8);
-        return len - h - 8;
+        int n = len - h - 8;                            /* skip frames too big for out, or */
+        if (n > (int)outsz) continue;                   /* shorter than their length field */
+        const uint8_t *e = g + h + 8;
+        if (4 + (e[2] << 8 | e[3]) > n) continue;
+        memcpy(out, e, n);
+        return n;
     }
     return 0;
 }
@@ -224,7 +228,7 @@ static int wpa2_handshake(rt2570 *d, const target *t, const uint8_t pmk[32]) {
     /* Message 1 */
     long until = now_ms() + 3000;
     while (now_ms() < until) {
-        len = recv_eapol(d, t, e, 200);
+        len = recv_eapol(d, t, e, sizeof e, 200);
         if (!len) continue;
         unsigned info = e[5] << 8 | e[6];
         if ((info & (EK_ACK | EK_PAIRWISE | EK_MIC)) == (EK_ACK | EK_PAIRWISE)) break;
@@ -253,7 +257,7 @@ static int wpa2_handshake(rt2570 *d, const target *t, const uint8_t pmk[32]) {
         if (tries == 0) printf("4-way 2/4 sent\n");
         long u2 = now_ms() + 1000;
         while (now_ms() < u2) {
-            len = recv_eapol(d, t, e, 200);
+            len = recv_eapol(d, t, e, sizeof e, 200);
             if (!len) continue;
             unsigned info = e[5] << 8 | e[6];
             if ((info & (EK_ACK | EK_MIC | EK_INSTALL)) == (EK_ACK | EK_MIC | EK_INSTALL)) { got3 = 1; break; }
@@ -420,7 +424,7 @@ int main(int argc, char **argv) {
     if (t.rsn) {
         if (!pmk_ok) {
             fprintf(stderr, "No passphrase given: stopping after association.\n");
-            if (g_trace) { uint8_t e[512]; long u = now_ms() + 2500; while (now_ms() < u) recv_eapol(&d, &t, e, 100); }
+            if (g_trace) { uint8_t e[512]; long u = now_ms() + 2500; while (now_ms() < u) recv_eapol(&d, &t, e, sizeof e, 100); }
         }
         else rc = wpa2_handshake(&d, &t, pmk) ? 1 : 0;
         hdr(f, 0xc0, t.bssid, d.mac, t.bssid); f[24] = 3; f[25] = 0;  /* deauth: leaving */

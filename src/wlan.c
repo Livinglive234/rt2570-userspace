@@ -255,7 +255,9 @@ static int extract_gtk(wlan_link *l, const uint8_t *e) {
 }
 
 /* ---------------- 4-way handshake ---------------- */
-static int recv_eapol_plain(wlan_link *l, uint8_t *out, unsigned ms) {
+/* Copies the EAPOL frame into out (outsz bytes). Frames that don't fit, or whose own
+ * length field claims more than arrived, are skipped: they come from the air unauthenticated. */
+static int recv_eapol_plain(wlan_link *l, uint8_t *out, size_t outsz, unsigned ms) {
     static uint8_t buf[RX_BUF]; long until = wlan_now_ms() + ms;
     while (wlan_now_ms() < until) {
         rt_rx rx; if (rt_recv(l->d, buf, &rx, 50) != 1 || rx.crc_err) continue;
@@ -263,8 +265,12 @@ static int recv_eapol_plain(wlan_link *l, uint8_t *out, unsigned ms) {
         if ((g[0] & 0x0c) != 0x08 || (g[1] & 0x40) || memcmp(g + 4, l->d->mac, 6) || memcmp(g + 10, l->bssid, 6)) continue;
         int h = (g[0] & 0x80) ? 26 : 24;
         if (len < h + 8 + 99 || memcmp(g + h, LLC_EAPOL, 8)) continue;
-        memcpy(out, g + h + 8, len - h - 8);
-        return len - h - 8;
+        int n = len - h - 8;
+        if (n > (int)outsz) continue;
+        const uint8_t *e = g + h + 8;
+        if (4 + (e[2] << 8 | e[3]) > n) continue;
+        memcpy(out, e, n);
+        return n;
     }
     return 0;
 }
@@ -273,7 +279,7 @@ static int four_way(wlan_link *l) {
     uint8_t e[600], m[600], snonce[32], anonce[32]; int len = 0;
     long until = wlan_now_ms() + 3000;
     while (wlan_now_ms() < until) {
-        len = recv_eapol_plain(l, e, 200);
+        len = recv_eapol_plain(l, e, sizeof e, 200);
         if (len && ((e[5] << 8 | e[6]) & (EK_ACK | EK_PAIRWISE | EK_MIC)) == (EK_ACK | EK_PAIRWISE)) break;
         len = 0;
     }
@@ -293,7 +299,7 @@ static int four_way(wlan_link *l) {
         send_eapol_plain(l, m, mlen);
         long u2 = wlan_now_ms() + 1000;
         while (wlan_now_ms() < u2) {
-            len = recv_eapol_plain(l, e, 200);
+            len = recv_eapol_plain(l, e, sizeof e, 200);
             if (len && ((e[5] << 8 | e[6]) & (EK_ACK | EK_MIC | EK_INSTALL)) == (EK_ACK | EK_MIC | EK_INSTALL)) { got3 = 1; break; }
         }
     }
